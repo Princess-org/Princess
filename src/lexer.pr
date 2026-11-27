@@ -1,6 +1,8 @@
 import util
 import json
 import vector
+import arena
+import strings
 
 // Reserve 0 for empty token
 export type TokenType = enum {
@@ -119,11 +121,20 @@ export type Brace = enum {
     BRACE
 }
 
+export type StringRef = struct {
+    data: *char
+    count: size_t
+}
+
 export type TokenValue = struct #union {
-    str: StringSlice
+    _str: StringRef
     ch: char
     i: uint64
     f: double
+}
+
+export def str(value: TokenValue) -> Str {
+    return strings::to_str(value._str.count, value._str.data)
 }
 
 export type Token = struct {
@@ -135,7 +146,7 @@ export type Token = struct {
     value: TokenValue
 }
 
-export def destruct(token: *Token) {
+/*export def destruct(token: *Token) {
     if token.tpe == TokenType::IDENTIFIER or
         token.tpe == TokenType::COMMENT or
         token.tpe == TokenType::ERROR or
@@ -161,6 +172,12 @@ export def construct(copy: *Token, this: *Token) {
     } else {
         copy.value = this.value
     }
+}*/
+
+export type Tokens = struct {
+    s: &string
+    token_list: *TokenList
+    mem: &Arena
 }
 
 export type TokenList = struct {
@@ -168,15 +185,19 @@ export type TokenList = struct {
     next: *TokenList
 }
 
-export def destruct(list: *TokenList) {
-    list = list.next
+export def destruct(tokens: *Tokens) {
+    if tokens.mem {
+        tokens.mem.free()
+    }
+
+    var list = tokens.token_list
     while list != null {
         let next = list.next
-        destruct(*list.value)
         free(list)
         list = next
     }
 }
+
 type Keyword = struct {
     token_type: TokenType
     str: StringSlice
@@ -284,10 +305,10 @@ def build_tree(keywords: [Keyword]) -> SymbolTree {
     return root
 }
 
-def get_keyword(s: StringSlice) -> Keyword {
+def get_keyword(s: StringRef) -> Keyword {
     var current = *KEYWORD_TREE
-    for var i in 0..s.length {
-        let c = s(i)
+    for var i in 0..s.count {
+        let c = @(s.data ++ i)
         var found = false
         for var i in 0..current.next.length {
             let n = current.next.get(i)
@@ -302,11 +323,11 @@ def get_keyword(s: StringSlice) -> Keyword {
         }
         if current.keyword.token_type != 0 {
             var found = false
-            if i == current.keyword.str.length - 1 == s.length - 1 {
+            if i == current.keyword.str.length - 1 == s.count - 1 {
                 found = true
-            } else if s.length == current.keyword.str.length {
-                for var j in i..s.length {
-                    if s(j) != current.keyword.str(j) {
+            } else if s.count == current.keyword.str.length {
+                for var j in i..s.count {
+                    if @(s.data ++ j) != current.keyword.str(j) {
                         return [] !Keyword
                     }
                 }
@@ -334,7 +355,8 @@ def print_tree(tree: &SymbolTree, depth: int) {
 
 let KEYWORD_TREE = build_tree(KEYWORDS)
 
-export def token_list_to_json(list: *TokenList) -> &Json {
+export def token_list_to_json(tokens: &Tokens) -> &Json {
+    var list = tokens.token_list
     let res = json::make_array()
     while list != null {
         let value = list.value
@@ -366,11 +388,11 @@ def simple_token(tpe: TokenType, line: int, column: int, end_line: int, end_colu
     ] !Token
 }
 
-def error_token(s: String, line: int, column: int, end_line: int, end_column: int) -> Token {
+def error_token(state: *State, s: Str, line: int, column: int, end_line: int, end_column: int) -> Token {
     var tok = [
         tpe = TokenType::ERROR, line = line, column = column, end_line = end_line, end_column = end_column
     ] !Token
-    tok.value.str = s
+    tok.value._str = state.allocate(s)
     return tok
 }
 
@@ -415,25 +437,25 @@ def parse_simple_escape_sequence(escape_char: char) -> int {
 }
 
 // TODO Use a state instead of passing all of these parameters one by one
-def next_char(s: Str, i: *int, line: *int, column: *int) -> char {
+def next_char(s: *State, i: *int, line: *int, column: *int) -> char {
     @i += 1
-    if @i >= length(s) {
+    if @i >= length(s.s) {
         return 0x1A !char
     }
 
-    let c = s(@i)
+    let c = s.s(@i)
     @column += 1
     return c
 }
 
-def peek_char(s: Str, i: *int, n: int) -> char {
-    if @i + n >= length(s) {
+def peek_char(s: *State, i: *int, n: int) -> char {
+    if @i + n >= length(s.s) {
         return 0x1A !char
     }
-    return s(@i + n)
+    return s.s(@i + n)
 }
 
-def parse_string(s: Str, triple_quoted: bool, i: *int, line: *int, column: *int) -> Token {
+def parse_string(s: *State, triple_quoted: bool, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
     
@@ -463,7 +485,7 @@ def parse_string(s: Str, triple_quoted: bool, i: *int, line: *int, column: *int)
                     let e2 = next_char(s, i, line, column)
 
                     if not valid_hex_char(e1) or not valid_hex_char(e2) {
-                        return error_token("Invalid escape sequence", start_line, start_column, @line, @column)
+                        return error_token(s, "Invalid escape sequence", start_line, start_column, @line, @column)
                     }
                     let esc_char = parse_hex_char(e1) << 4 | parse_hex_char(e2)
                     code_point = code_point << 8 | esc_char
@@ -474,14 +496,14 @@ def parse_string(s: Str, triple_quoted: bool, i: *int, line: *int, column: *int)
                     if code_point <= 0x10FFFF {
                         res += utf8_encode(code_point)
                     } else {
-                        return error_token("Invalid unicode sequence", start_line, start_column, @line, @column)
+                        return error_token(s, "Invalid unicode sequence", start_line, start_column, @line, @column)
                     }
                 }
             } else if escape_char == '\n' {
                 @line += 1
                 @column = 0
             } else {
-                return error_token("Invalid escape sequence", start_line, start_column, @line, @column)
+                return error_token(s, "Invalid escape sequence", start_line, start_column, @line, @column)
             }
         } else if c == '"' {
             if triple_quoted {
@@ -506,16 +528,16 @@ def parse_string(s: Str, triple_quoted: bool, i: *int, line: *int, column: *int)
     }
 
     if not end_of_string {
-        return error_token("Unexpected end of file while parsing string literal", start_line, start_column, @line, @column)
+        return error_token(s, "Unexpected end of file while parsing string literal", start_line, start_column, @line, @column)
     }
 
     next_char(s, i, line, column)
     let tok = simple_token(TokenType::STRING, start_line, start_column, @line, @column)
-    tok.value.str = to_slice(res.to_str())
+    tok.value._str = s.allocate(res.to_str())
     return tok
 }
 
-def parse_char(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_char(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -530,17 +552,17 @@ def parse_char(s: Str, i: *int, line: *int, column: *int) -> Token {
             let e1 = next_char(s, i, line, column)
             let e2 = next_char(s, i, line, column)
             if not valid_hex_char(e1) or not valid_hex_char(e2) {
-                return error_token("Invalid escape sequence", start_line, start_column, @line, @column)
+                return error_token(s, "Invalid escape sequence", start_line, start_column, @line, @column)
             }
             let esc_char = parse_hex_char(e1) << 4 | parse_hex_char(e2)
             result = esc_char !char
         } else {
-            return error_token("Invalid escape sequence", start_line, start_column, @line, @column)
+            return error_token(s, "Invalid escape sequence", start_line, start_column, @line, @column)
         }
     } else if c == '\n' {
         @line += 1
         @column = 0
-        return error_token("Unexpected new line", start_line, start_column, @line, @column) 
+        return error_token(s, "Unexpected new line", start_line, start_column, @line, @column) 
     } else {
         result = c
     }
@@ -552,12 +574,12 @@ def parse_char(s: Str, i: *int, line: *int, column: *int) -> Token {
         return tok
     }
 
-    return error_token("Unexpected end of file while parsing character", start_line, start_column, @line, @column)
+    return error_token(s, "Unexpected end of file while parsing character", start_line, start_column, @line, @column)
 }
 
 // TODO Refactor the following three functions into one
 
-def parse_hex_int(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_hex_int(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -581,7 +603,7 @@ def parse_hex_int(s: Str, i: *int, line: *int, column: *int) -> Token {
     return tok
 }
 
-def parse_oct_int(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_oct_int(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -605,7 +627,7 @@ def parse_oct_int(s: Str, i: *int, line: *int, column: *int) -> Token {
     return tok
 }
 
-def parse_bin_int(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_bin_int(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column 
 
@@ -629,7 +651,7 @@ def parse_bin_int(s: Str, i: *int, line: *int, column: *int) -> Token {
     return tok
 }
 
-def parse_int(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_int(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -663,7 +685,7 @@ def parse_int(s: Str, i: *int, line: *int, column: *int) -> Token {
 }
 
 // TODO This gives the "wrong" bits for 10.555 
-def parse_float(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_float(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -713,7 +735,7 @@ def parse_float(s: Str, i: *int, line: *int, column: *int) -> Token {
     return tok
 }
 
-def parse_number(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_number(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -743,7 +765,7 @@ def parse_number(s: Str, i: *int, line: *int, column: *int) -> Token {
     return parse_int(s, i, line, column)
 }
 
-def parse_identifier(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_identifier(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -760,11 +782,11 @@ def parse_identifier(s: Str, i: *int, line: *int, column: *int) -> Token {
     }
 
     let tok = simple_token(TokenType::IDENTIFIER, start_line, start_column, @line, @column)
-    tok.value.str = token
+    tok.value._str = token
     return tok
 }
 
-def parse_eol_comment(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_eol_comment(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
     let start = @i
@@ -778,12 +800,12 @@ def parse_eol_comment(s: Str, i: *int, line: *int, column: *int) -> Token {
     }
     
     let tok = simple_token(TokenType::COMMENT, start_line, start_column, @line, @column)
-    tok.value.str = s.slice(start, @i)
+    tok.value._str = s.slice(start, @i)
 
     return tok
 }
 
-def parse_comment(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_comment(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
     let start = @i
@@ -812,11 +834,11 @@ def parse_comment(s: Str, i: *int, line: *int, column: *int) -> Token {
     }
 
     let tok = simple_token(TokenType::COMMENT, start_line, start_column, @line, @column)
-    tok.value.str = s.slice(start, @i)
+    tok.value._str = s.slice(start, @i)
     return tok
 }
 
-def parse_pragma(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_pragma(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
     let start = @i
@@ -826,11 +848,11 @@ def parse_pragma(s: Str, i: *int, line: *int, column: *int) -> Token {
     }
 
     let tok = simple_token(TokenType::PRAGMA, start_line, start_column, @line, @column)
-    tok.value.str = s.slice(start, @i)
+    tok.value._str = s.slice(start, @i)
     return tok  
 }
 
-def parse_symbol(s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_symbol(s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -914,7 +936,7 @@ def parse_symbol(s: Str, i: *int, line: *int, column: *int) -> Token {
 
     if tt == TokenType::ERROR {
         next_char(s, i, line, column)
-        return error_token("Invalid symbol", start_line, start_column, @line, @column)
+        return error_token(s, "Invalid symbol", start_line, start_column, @line, @column)
     }
     
     for var j in 0..length {
@@ -927,7 +949,7 @@ def is_whitespace(c: char) -> bool {
     return c == ' ' or c == '\t' or c == '\r'
 }
 
-def parse_whitespace(brace_stack: &Vector(Brace), s: Str, i: *int, line: *int, column: *int) -> Token {
+def parse_whitespace(brace_stack: &Vector(Brace), s: *State, i: *int, line: *int, column: *int) -> Token {
     let start_line = @line
     let start_column = @column
 
@@ -943,8 +965,32 @@ def parse_whitespace(brace_stack: &Vector(Brace), s: Str, i: *int, line: *int, c
     return simple_token(TokenType::WHITESPACE, start_line, start_column, @line, @column)
 }
 
-export def lex(s: Str, line: int = 0, column: int = 0, end_line: int = MAX_INT32, end_column: int = MAX_INT32) -> *TokenList {
+type State = struct {
+    s: &string
+    mem: &Arena
+}
+
+def slice(s: *State, start: int, end: int) -> StringRef {
+    return [ data = s.s.value ++ start, count = end - start ] !StringRef
+}
+
+def allocate(s: *State, str: Str) -> StringRef {
+    // TODO Why can arena only allocate 1 byte minimum? Do addresses need to be unique or can they overlap
+    let data = s.mem.allocate(str.length if str.length > 0 else 1) !*char
+    memcpy(data, get_internal_buffer(*str), str.length)
+    return [ data = data, count = str.length ] !StringRef
+}
+
+def length(s: *State) -> size_t {
+    return s.s.length
+}
+
+export def lex(input: Str, line: int = 0, column: int = 0, end_line: int = MAX_INT32, end_column: int = MAX_INT32) -> &Tokens {
     
+    let mem = arena::make()
+    let state = [ s = input.to_array(), mem = mem ] !State
+    let s = *state
+
     var token_list = zero_allocate(TokenList)
     var head = token_list
     var brace_stack = vector::make(Brace)
@@ -957,7 +1003,7 @@ export def lex(s: Str, line: int = 0, column: int = 0, end_line: int = MAX_INT32
         if start_line > line  { break }
 
         start_column += 1
-        if s(i) == '\n' {
+        if s.s(i) == '\n' {
             start_line += 1
             start_column = 0
         }
@@ -1051,5 +1097,11 @@ export def lex(s: Str, line: int = 0, column: int = 0, end_line: int = MAX_INT32
     token_list.value = simple_token(TokenType::EOF, line, column, line, column + 1)
     token_list.next = null
 
-    return head
+    let tokens = [] !&Tokens
+    tokens.s = state.s
+    tokens.token_list = head
+    tokens.mem = mem
+
+    return tokens
+
 }
