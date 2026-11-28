@@ -9,6 +9,7 @@ from strings export *
 #if defined DEBUG_REF_CYCLES {
     import set
     import map
+    import reflection
     
     type Root = struct {
         _ref: runtime::Ref
@@ -18,6 +19,7 @@ from strings export *
 
     var lock = false
     var ref_roots: *&map::Map(uint64, Root) = null // This is so that we keep the memory around
+    var ref_to_types: *& // We can't put the type here apparently
 
     // Internal methods
     def add_root(_ref: runtime::Ref, file: *char, line: int) {
@@ -25,6 +27,8 @@ from strings export *
         var l = lock
         lock = true
         if not ref_roots {
+            ref_to_types = zero_allocate(type &)
+            @ref_to_types = reflection::types
             ref_roots = zero_allocate(type &map::Map(uint64, Root))
             @ref_roots = map::make(uint64, Root)
         }
@@ -46,7 +50,8 @@ from strings export *
         let visited = set::make(uint64)
         let cycle = find_cycle(n, root._ref, visited, all, children)
         if cycle {
-            error("Cycle root: ", ref_type(root._ref).tpe.name, " ", root.file + "@" + root.line, " (", _ref !*, ") \n")
+            let reftype = ref_type(root._ref) !ReferenceT
+            error("Cycle root: ", reftype.name, " ", root.file + "@" + root.line, " (", _ref !*, ") \n")
         }
         all.add(_ref)
         return cycle
@@ -62,15 +67,16 @@ from strings export *
         return new_map
     }
 
-    def find_cycle(tpe: *runtime::Type, n: *int, cur: *, visited: &Set(uint64), all: &Set(uint64), children: &Set(uint64)) -> uint64 {
-        if tpe.kind == runtime::TypeKind::REFERENCE {
+    def find_cycle(tpe: reflection::Type, n: *int, cur: *, visited: &Set(uint64), all: &Set(uint64), children: &Set(uint64)) -> uint64 {
+        if tpe.type == ReferenceT {
             let _ref = @(cur !*runtime::Ref)
             let cycle = find_cycle(n, _ref, copy(visited), all, children)
             children.add(_ref.value !uint64)
             return cycle
-        } else if tpe.kind == runtime::TypeKind::STRUCT or tpe.kind == runtime::TypeKind::UNION {
-            for var i in 0..tpe.fields.size {
-                let field = tpe.fields(i)
+        } else if tpe.type == StructT or tpe.type == UnionT {
+            let box = tpe !RecordT
+            for var i in 0..box.members.size {
+                let field = box.members(i)
 
                 let value = cur ++ field.offset
                 let cycle = find_cycle(field.tpe, n, value, copy(visited), all, children)
@@ -79,22 +85,24 @@ from strings export *
                     return cycle
                 }
             }
-        } else if tpe.kind == runtime::TypeKind::STATIC_ARRAY {
-            for var i in 0..tpe.length {
-                let child = cur ++ (i * tpe.tpe.size)
-                let cycle = find_cycle(tpe.tpe, n, child, copy(visited), all, children)
+        } else if tpe.type == StaticArrayT {
+            let arrt = tpe !StaticArrayT
+            for var i in 0..arrt.length {
+                let child = cur ++ (i * arrt.tpe.size)
+                let cycle = find_cycle(arrt.tpe, n, child, copy(visited), all, children)
                 if cycle {
-                    error("-> ", tpe.name, "[", i, "]\n")
+                    error("-> ", arrt.name, "[", i, "]\n")
                     return cycle
                 }
             }
-        } else if tpe.kind == runtime::TypeKind::ARRAY {
+        } else if tpe.type == ArrayT {
+            let arrt = tpe !ArrayT
             let value = @(cur !*[int8])
             for var i in 0..value.size {
-                let child = value.value ++ (i * tpe.tpe.size)
-                let cycle = find_cycle(tpe.tpe, n, child, copy(visited), all, children)
+                let child = value.value ++ (i * arrt.tpe.size)
+                let cycle = find_cycle(arrt.tpe, n, child, copy(visited), all, children)
                 if cycle {
-                    error("-> ", tpe.name, "[", i, "]\n")
+                    error("-> ", arrt.name, "[", i, "]\n")
                     return cycle
                 }
             }
@@ -116,8 +124,8 @@ from strings export *
         var cycle: uint64 = 0
         visited.add(cur.value !uint64)
         if not all.contains(cur.value !uint64) { 
-            let rtpe = ref_type(cur)
-            if rtpe and rtpe.tpe {
+            let rtpe = ref_type(cur) !ReferenceT
+            if rtpe.tpe {
                 cycle = find_cycle(rtpe.tpe, n, cur.value, visited, all, children)
             }
         }
@@ -143,7 +151,8 @@ from strings export *
             let root = (@ref_roots)(_ref)
             cstd::printf("[%*d/%d] ".value, 1 + log10(num_roots) !int, i + 1, num_roots)
             let prev_n = n
-            print(_ref !*, ": ", root._ref.tpe.name, " (" , @root._ref.ref_count, ")")
+            let tpe = ref_type(root._ref) !ReferenceT
+            print(_ref !*, ": ", tpe.name, " (" , @root._ref.ref_count, ")")
             fflush(stdout())
 
             find_cycle_root(_ref, *n, all, children)
@@ -162,7 +171,8 @@ from strings export *
             if not _ref { continue }
             if not children.contains(_ref) {
                 let root = (@ref_roots)(_ref)
-                error("No reference to ", _ref !*, ": ", root._ref.tpe.name, " ", root.file, "@", root.line, " (", @root._ref.ref_count, ")\n")
+                let tpe = ref_type(root._ref) !ReferenceT
+                error("No reference to ", _ref !*, ": ", tpe.name, " ", root.file, "@", root.line, " (", @root._ref.ref_count, ")\n")
                 m += 1
             }
         }
