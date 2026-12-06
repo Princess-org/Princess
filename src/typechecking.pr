@@ -475,7 +475,7 @@ def resolve_generic(generic: &Pattern, scpe: &Scope, error_on_fail: bool = true,
             }
             if generic.kind == TypeKind::TYPE_INSTANCE {
                 let type_constructor = resolve(generic.tpe, scpe, error_on_fail, force_compile = force_compile)
-                if not type_constructor or not type_constructor.resolve().tc_node { return 0 }
+                if not type_constructor /*or not type_constructor.resolve().tc_node*/ { return 0 }
                 return type_instance(generic.node, type_constructor, param_ids, scpe, error_on_fail)
             } else if generic.kind == TypeKind::TUPLE {
                 return tuple(param_ids)
@@ -675,7 +675,7 @@ export def != (this: &Pattern, other: &Pattern) -> bool {
 export def generic_to_string(typeref: &TypeRef) -> Str {
     if not typeref { return "null" }
     if typeref.tpe {
-        return debug::type_to_str(typeref.tpe)
+        return debug::type_to_str(typeref.tpe, full_name = true)
     } else if typeref.name {
         return typeref.name
     } else if typeref.pattern {
@@ -723,7 +723,7 @@ def generic_to_string(generic: &Pattern) -> Str {
         res += ']'
         return res
     } else if generic.kind == TypeKind::FUNCTION or generic.kind == TypeKind::CLOSURE {
-        var res: &StringBuffer = "def [" if generic.kind == TypeKind::CLOSURE else "["
+        var res: &StringBuffer = "def [" if generic.kind == TypeKind::FUNCTION else "["
         var len = generic.parameter_t.length()
         for var i in 0..len {
             res += generic_to_string(generic.parameter_t(i).tpe)
@@ -739,6 +739,7 @@ def generic_to_string(generic: &Pattern) -> Str {
                 res += ", "
             }
         }
+        res += "]"
         return res
     } else if generic.kind == TypeKind::TUNION {
         var res: &StringBuffer = "("
@@ -1494,23 +1495,28 @@ export type FunctionDef = struct {
     is_polymorphic: Ternary
 }
 export def print_fdef(fdef: FunctionDef) {
-    print(fdef.name + "(")
+    print(fdef_to_str(fdef), "\n")
+}
+export def fdef_to_str(fdef: FunctionDef) -> Str {
+    var buf: &StringBuffer = ""
+    buf += fdef.name + "("
     for var i in 0..fdef.parameter_t.length() {
         let p = fdef.parameter_t(i)
-        print(p.name + ": ", generic_to_string(p.tpe))
+        buf += p.name + ": " + generic_to_string(p.tpe)
         if i < fdef.parameter_t.length() - 1 {
-            print(", ")
+            buf += ", "
         }
     }
-    print(" -> ")
+    buf += ") -> "
     for var i in 0..fdef.return_t.length() {
         let r = fdef.return_t(i)
-        print(generic_to_string(r))
+        buf += generic_to_string(r)
         if i < fdef.return_t.length() - 1 {
-            print(", ")
+            buf += ", "
         }
     }
-    print(")\n")
+    buf += ")"
+    return buf
 }
 export def hash(fdef: FunctionDef) -> uint64 {
     var h: uint64
@@ -1522,10 +1528,10 @@ export def hash(fdef: FunctionDef) -> uint64 {
     for var r in fdef.return_t {
         h = combine_hashes(h, hash(r))
     }
-    return combine_hashes(hash(fdef.name), h)
+    return combine_hashes(hash(fdef.unmangled), h)
 }
 export def == (this: FunctionDef, other: FunctionDef) -> bool {
-    if this.name != other.name { return false }
+    if this.unmangled != other.unmangled { return false }
     if this.context != other.context { return false }
 
     if this.parameter_t and other.parameter_t {
@@ -1762,14 +1768,16 @@ def type_instance(node: &parser::Node, tc_tpe: TypeId, tc_args: &Vector(TypeId),
 
     let type_tuple = [ ctor = type_constructor.id, types = tc_args ] !TypeTuple
     var id: TypeId
+    var cached = false
     if type_registry_instance.contains(type_tuple) {
         let instance = type_registry_instance(type_tuple)
-        if not instance.tc_cached {
-            return instance.id
-        }
-        id = instance.id
+        return instance.id
     } else {
         id = next_type_id()
+    }
+
+    if not type_constructor.tc_node {
+        return 0
     }
 
     let tc_node = parser::deep_copy_node(type_constructor.tc_node)
@@ -2683,7 +2691,7 @@ export def check_create_dependency(a: &Type, b: &Type, state: &State) {
 
 export def implements_interface(
     tpe: &Type, right: &Type, scpe: &scope::Scope, 
-    module: &toolchain::Module, functions: &Vector(&Value) = null, 
+    module: &toolchain::Module, functions: &Vector(&scope::Value) = null, 
     error_on_fail: bool = false, node: &parser::Node = null
 ) -> bool {
 
@@ -5873,7 +5881,7 @@ def walk_Lambda_body(node: &parser::Node, state: &State) {
 
     let function_state = make_struct_type(members)
     function_state.id = function.state
-    function_state.name = function.unmangled + ".context"
+    function_state.name = function.name + ".context"
     function_state.type_name = make_unique_name(function_state.name, state)
     register_internal(function.state, function_state)
 
@@ -6173,7 +6181,7 @@ export def walk_Def(node: &parser::Node, fun: &compiler::Function, state: &State
 
         let function_state = make_struct_type(members)
         function_state.id = fun.state
-        function_state.name = fun.unmangled + ".context"
+        function_state.name = fdef.name + ".context"
         function_state.type_name = make_unique_name(function_state.name, state)
         register_internal(fun.state, function_state)
     }
@@ -6278,6 +6286,8 @@ export def walk_TypeDecl(node: &parser::Node, state: &State) {
             var is_new_type = is_stub
             if left.kind == parser::NodeKind::TYPE_CONSTRUCTOR {
                 type_value = lookup_type_constructor(left, value, state)
+                is_new_type = true
+                //print("Looking up type constructor: ", parser::identifier_to_str(name), " -> ", left.tpe, "\n")
             } else {
                 let typeref = type_lookup(value, state, lookup_default = true)
                 type_value = resolve(typeref, state.scope, force_compile = true)
@@ -7117,7 +7127,7 @@ def wrap_iterable(expr: &parser::Node, state: &State) -> &parser::Node {
 
         walk(expr.parent, function, state)
 
-        if not (function.tpe.kind == TypeKind::REFERENCE and function.tpe.tpe and function.tpe.tpe.resolve().tc_tpe == builtins::generator_t()) {        
+        if not (function.tpe.kind == TypeKind::REFERENCE and function.tpe.tpe and function.tpe.tpe.resolve().tc_tpe == builtins::generator_t()) {
             errors::errorn(expr, "Wrong return type for generator, needs to return &Generator(T), got ", debug::type_to_str(expr.tpe))  
             return null
         }

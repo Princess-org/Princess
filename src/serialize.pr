@@ -125,7 +125,7 @@ def serialize_type(fp: File, tpe: &typechecking::Type, state: &Serialize, is_ali
         }
         write_type(fp, tpe._tpe, state)
     } else if typechecking::is_struct(tpe) {
-        let sz = tpe.fields.length()
+        var sz = tpe.fields.length()
         fp.write(*tpe.is_literal)
         fp.write(*sz)
         for var i in 0..sz {
@@ -135,6 +135,19 @@ def serialize_type(fp: File, tpe: &typechecking::Type, state: &Serialize, is_ali
             fp.write(*field.properties.bit_size)
             fp.write(*field.properties.is_embed)
             fp.write_str(field.name)
+        }
+
+
+        if tpe.const_fields {
+            sz = tpe.const_fields.length()
+        } else { sz = 0 }
+        
+        fp.write(*sz)
+        for var i in 0..sz {
+            let cfield = tpe.const_fields(i)
+            write_type(fp, cfield.tpe, state)
+            serialize_value(fp, cfield.properties.value, state)
+            fp.write_str(cfield.name)
         }
     } else if tpe.kind == typechecking::TypeKind::FUNCTION or
         tpe.kind == typechecking::TypeKind::CLOSURE {
@@ -204,6 +217,31 @@ def serialize_type(fp: File, tpe: &typechecking::Type, state: &Serialize, is_ali
         error(tpe.kind, "\n")
         assert
     }
+}
+
+def serialize_impl(fp: File, impl: &scope::Impl, state: &Serialize) {
+    let share = impl.share !byte
+    fp.write(*share)
+    let module = impl.module
+    fp.write_str(module.filename)
+    serialize_typeref(fp, impl.left, state)
+    serialize_typeref(fp, impl.right, state)
+}
+
+def deserialize_impl(fp: File, state: &Deserialize) -> &scope::Impl {
+    var share: byte
+    fp.read(*share)
+    let module_filename = fp.read_str()
+    let module = toolchain::create_module_if_absent(module_filename, null)
+    let left = deserialize_typeref(fp)
+    let right = deserialize_typeref(fp)
+
+    return [ 
+        share = share !parser::ShareMarker, 
+        module = module, 
+        left = left, 
+        right = right 
+    ] !scope::Impl
 }
 
 def serialize_function_data(fp: File, function: &compiler::Function, state: &Serialize) {
@@ -338,7 +376,9 @@ def resolve_parameters(parameter_t: &Vector(typechecking::NamedParameterPre), de
     for var i in 0..parameter_t.length() {
         var np = parameter_t(i)
         resolve_typeref(deserialize, np.tpe)
-        if np.value { resolve_value(np.value !*compiler::Value) }
+        if np.value { 
+            resolve_value(np.value !*compiler::Value) 
+        }
     }
 }
 
@@ -440,6 +480,14 @@ def serialize_typeref(fp: File, typeref: &typechecking::TypeRef, state: &Seriali
         fp.write(*K_NONE)
         return
     }
+    // Try to resolve type if it hasn't been already
+    // This might be necessary on subsequent serailize/deserialize cycles
+    // because the type is not getting looked up until it is actually used
+    // but if nothing gets recompiled, it doesn't try to resolve it on its own
+    if not typeref.tpe {
+        typeref.resolve(state.module.scope, error_on_fail = false)
+    }
+
     var kind = K_GENERIC
     if typeref.tpe {
         kind = K_TYPE
@@ -558,7 +606,7 @@ def deserialize_type(fp: File, state: &Deserialize) -> &typechecking::Type {
 
     var defmodule: &toolchain::Module
     if defmodule_str {
-        let path = toolchain::find_module_file(defmodule_str, state.module)
+        let path = toolchain::find_module_file(typechecking::identifier_from_str(defmodule_str), state.module)
         defmodule = toolchain::create_module_if_absent(path, defmodule_str)
     }
 
@@ -640,7 +688,20 @@ def deserialize_type(fp: File, state: &Deserialize) -> &typechecking::Type {
             np.name = fp.read_str()
             fields.push(np)
         }
+
+        let const_fields = vector::make(typechecking::StructMember)
+        fp.read(*sz)
+        for var i in 0..sz {
+            var cfield = [] !typechecking::StructMember
+            cfield.tpe = read_type(fp)
+            cfield.properties.is_const = true
+            cfield.properties.value = deserialize_value(state, fp)
+            cfield.name = fp.read_str()
+            const_fields.push(cfield)
+        }
+
         tpe.fields = fields
+        tpe.const_fields = const_fields
         tpe.size = size
         tpe.align = align
         tpe.is_literal = is_literal
@@ -702,7 +763,10 @@ def deserialize_type(fp: File, state: &Deserialize) -> &typechecking::Type {
     case typechecking::TypeKind::ENUM
         tpe._tpe = read_type(fp)
 
-        assert defmodule and defmodule.deserialize
+        if not defmodule or not defmodule.deserialize {
+            error("Error deserializing enum type ", tpe.name, ": module not found\n")
+            assert
+        }
 
         let scpe = scope::enter_scope(defmodule.scope)
         defmodule.deserialize.scopes.push(scpe)
@@ -1006,7 +1070,7 @@ def deserialize_ident(fp: File, module: &toolchain::Module) -> scope::Ident {
     let name = fp.read_str()
     let signature = fp.read_str()
     let module_name = fp.read_str()
-    let path = toolchain::find_module_file(module_name, module)
+    let path = toolchain::find_module_file(typechecking::identifier_from_str(module_name), module)
     let dep_module = toolchain::create_module_if_absent(path, module_name)
 
     return [ 
@@ -1666,6 +1730,12 @@ export def serialize(module: &toolchain::Module) {
         fp.write(*dst)
     }
 
+    // Serialize impls
+    fp.write(*module.scope.impls.length)
+    for var impl in module.scope.impls {
+        serialize_impl(fp, impl, state)
+    }
+
     // Serialize types for this module
     // We need to create a temporary file for this because
     // we do not know how many types we will write until we have written them all,
@@ -1810,9 +1880,13 @@ export def resolver_pass(module: &toolchain::Module) {
     defer close(fp)
 
     let source_fp = open(module.filename, "rb")
-    defer close(source_fp)
+    if source_fp {
+        defer close(source_fp)
 
-    if modified_time(source_fp) > modified_time(fp) {
+        if modified_time(source_fp) > modified_time(fp) {
+            toolchain::set_dirty(module)
+        }
+    } else {
         toolchain::set_dirty(module)
     }
 
@@ -1842,7 +1916,9 @@ export def resolver_pass(module: &toolchain::Module) {
     fp.read(*size)
     debug::trace("Loading " + size + " re-exports")
     for var i in 0..size {
-        let mod = toolchain::find_module(fp.read_str())
+        let module_Str = fp.read_str()
+        let path = toolchain::find_module_file(typechecking::identifier_from_str(module_Str), module)
+        let mod = toolchain::create_module_if_absent(path, module_Str)
         let name = fp.read_str()
         let ident = parser::make_identifier(name) if name else null
         var types_size: uint64
@@ -1931,6 +2007,12 @@ export def resolver_pass(module: &toolchain::Module) {
                 dst = dst 
             ] !toolchain::Cast
         )
+    }
+
+    fp.read(*size)
+    for var i in 0..size {
+        let impl = deserialize_impl(fp, deserialize)
+        deserialize.module.scope.impls.push(impl)
     }
 
     // Deserialize types
@@ -2067,9 +2149,8 @@ export def define_members(module: &toolchain::Module) {
             module.imported.add(fdef.name)
         }
 
-        debug::trace("Defined function " + fdef.name + " (" + entry.hash + ")")
+        debug::trace("Defined function " + typechecking::fdef_to_str(fdef) + " (" + entry.hash + ")")
         print_deps(value)
-        //typechecking::print_fdef(entry.fdef)
 
         consteval::const_module.result.add_function(fdef.name, value.function)
     }
@@ -2127,6 +2208,11 @@ export def define_members(module: &toolchain::Module) {
         let new_cast = [src = src, dst = dst] !toolchain::Cast
         module.dyn_casts(new_cast) = fun
         consteval::const_module.dyn_casts(new_cast) = fun
+    }
+
+    for var impl in module.scope.impls {
+        resolve_typeref(deserialize, impl.left)
+        resolve_typeref(deserialize, impl.right)
     }
 }
 
@@ -2351,9 +2437,12 @@ export def resolve_types(module: &toolchain::Module) {
                 
                 for var key in @tpe.scope.fields.keys() {
                     let field = tpe.scope.fields(key)
-                    field.tpe.tpe = wrapped.id
+                    field.tpe.tpe = tpe.id
                     field.value.tpe = wrapped.id
                 }
+
+                // TODO not sure why this is needed?
+                types_to_resolve.add(reference(tpe.id))
 
             case typechecking::TypeKind::TYPE_CONSTRUCTOR
                 tpe.id = typechecking::next_type_id()
@@ -2394,6 +2483,10 @@ export def resolve_types(module: &toolchain::Module) {
 
             if tpe.tc_tpe {
                 //print("After: ", tpe.tc_tpe, "\n")
+                /*print("Registering type instance ", tpe.tc_tpe, " ", debug::type_to_str(tpe.tc_tpe, full_name = true), "\n")
+                for var arg in tpe.tc_args {
+                    print("\tArg: ", arg, " ", debug::type_to_str(arg, full_name = true), "\n")
+                }*/
                 typechecking::register_type_instance(tpe)
             }
 
@@ -2434,10 +2527,19 @@ export def resolve_types(module: &toolchain::Module) {
             new_members.push(member)
         }
 
+        var new_const_members = vector::make(typechecking::StructMember)
+        for var i in 0..tpe.const_fields.length() {
+            let member = tpe.const_fields(i)
+            let new = deserialized_types(member.tpe)
+            member.tpe = new.id
+            resolve_value(member.properties.value !*compiler::Value)
+            new_const_members.push(member)
+        }
+
         if tpe.kind == typechecking::TypeKind::STRUCT {
-            tpe = typechecking::make_struct_type(new_members)
+            tpe = typechecking::make_struct_type(new_members, new_const_members)
         } else {
-            tpe = typechecking::make_union_type(new_members)
+            tpe = typechecking::make_union_type(new_members, new_const_members)
         }
 
         tpe.id = id
@@ -2537,6 +2639,12 @@ export def resolve_types(module: &toolchain::Module) {
             close(bfp)
         }
     }
+
+    // Re-write the types back into deserialize
+    for var hash in @deserialize.deserialized_types.keys() {
+        let tpe = deserialized_types(hash)
+        deserialize.deserialized_types(hash) = tpe
+    }
 }
 
 def check_function_dependency(deserialize: &Deserialize, entry: &FunctionEntry, module: &toolchain::Module) {
@@ -2616,6 +2724,18 @@ def check_function_dependency(deserialize: &Deserialize, entry: &FunctionEntry, 
         val.function.is_typechecked = false
         val.function.is_compiled = false
         toolchain::set_dirty(module)
+    }
+}
+
+export def trigger_impls {
+    for var e in toolchain::modules {
+        let module = e.value
+        if not module.deserialize { continue }
+        let deserialize = module.deserialize
+        for var e in deserialize.deserialized_types {
+            let tpe = e.value
+            scope::trigger_impl(module.scope, tpe.id)
+        }
     }
 }
 

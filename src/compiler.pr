@@ -3453,7 +3453,7 @@ def walk_Call(node: &parser::Node, state: &State) -> Value {
             args(i) = ret
         } else {
             arg.value.tpe = arg.tpe // This is because consteval may not know about the type beforehand
-            if arg.value.tpe.kind == typechecking::TypeKind::REFERENCE {
+            if arg.value.tpe.kind == typechecking::TypeKind::REFERENCE and arg.value.kind != ValueKind::NULL {
                 arg.value.values(1).tpe = pointer(arg.tpe.tpe)
             }
             args(i) = @arg.value
@@ -6298,7 +6298,7 @@ def walk_Def(node: &parser::Node, state: &State) {
     let loc = make_location(node, state)
     let context_tpe = function.state
 
-    //typechecking::create_type_entry(typechecking::reference(context_tpe))
+    //create_type(reference(context_tpe), state.module)
 
     let value = state.scope.get(name)
     if not value { return }
@@ -6348,7 +6348,7 @@ def create_closure_context(function: &Function, ret: Value, loc: &Value, state: 
     var closure = [ kind = ValueKind::UNDEF, tpe = typechecking::reference(0) ] !Value
     closure = state.insert_value(typechecking::reference(0), closure, ref_count, [0], loc)
     closure = state.insert_value(typechecking::reference(0), closure, context_ptr_i8, [1], loc)
-    closure = state.insert_value(typechecking::reference(0), closure, context_tpe_value, [2], loc)
+    closure = state.insert_value(typechecking::reference(context_tpe.id), closure, context_tpe_value, [2], loc)
 
     let ftpe = function.fdef.to_type()
     let context_fun_ptr = state.gep(pointer(pointer(ftpe)), ret.tpe.tpe, ret, [make_int_value(0), make_int_value(0)], loc)
@@ -7754,13 +7754,17 @@ export def create_function(
     is_consteval: bool = false
 ) -> &Function {
     let function = state.module.result.functions.get_or_default(fdef.name, null)
-    if not function { return null }
-
+    if not function { 
+        error("Didn't find function ", fdef.name, "!\n")
+        return null 
+    }
+    
     function.forward_declare = false
     if function.is_compiled { 
         return function 
     }
 
+    function.constants = map::make(Str, type &Global)
     function.name = fdef.name
     function.unmangled = fdef.unmangled
 
@@ -7887,6 +7891,9 @@ export def create_function(
         }
 
         if is_closure {
+            // Add it as a companion function to the enclosing function
+            add_companion(state.function_stack(1), function)
+            
             let context_ptr_i8 = state.extract_value(pointer(0), [
                 kind = ValueKind::LOCAL,
                 tpe = typechecking::reference(0),
@@ -9504,11 +9511,16 @@ export def load_fun_load_types_function {
         var lock = fun_load_types_rec_lock
         fun_load_types_rec_lock = true
         let fun = scope::get(reflection.scope, parser::make_identifier("load_types"))
-        if consteval::is_static and fun and fun.node {
-            fun_load_types = fun
-            consteval::compile_function_no_queue(fun, state.scope)
-            consteval::compile_queued_functions()
-            create_builtin_functions()
+        if consteval::is_static and fun {
+            if fun.node {
+                fun_load_types = fun
+                consteval::compile_function_no_queue(fun, state.scope)
+                consteval::compile_queued_functions()
+                create_builtin_functions()
+            } else if fun.is_cached {
+                // No need to compile it, it's cached
+                fun_load_types = fun
+            }
         }
         fun_load_types_rec_lock = lock
     }
@@ -9531,7 +9543,8 @@ export def generate_reflection_data_queued -> &io::ByteStream, &UniquedStrings, 
     load_fun_load_types_function()
 
     var do_eval = true
-    if not fun_load_types or not fun_load_types.node { do_eval = false }
+    if fun_load_types and fun_load_types.is_cached { do_eval = true }
+    else if not fun_load_types or not fun_load_types.node { do_eval = false }
     else {
         let ltfun = fun_load_types.node.value.def_.function
         if not ltfun { do_eval = false }
