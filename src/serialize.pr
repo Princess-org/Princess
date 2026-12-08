@@ -198,6 +198,12 @@ def serialize_type(fp: File, tpe: &typechecking::Type, state: &Serialize, is_ali
             let np = tpe.parameter_t(i)
             fp.write_str(np.name)
         }
+        let has_right = tpe.tc_right !bool
+        fp.write(*has_right)
+        if has_right {
+            serialize_typeref(fp, tpe.tc_right, state)
+        }
+
         /*let loc = tpe.tc_node.loc
         fp.write(*loc.line)
         fp.write(*loc.column)
@@ -282,7 +288,67 @@ def serialize_function_data(fp: File, function: &compiler::Function, state: &Ser
     }
 }
 
-def deserialize_function_data(fp: File, entry: &FunctionEntry, deserialize: &Deserialize) {
+export def deserialize_function_data(function: &compiler::Function) {
+    if function.block { return }
+    let entry = function.cached_entry
+    if not entry { return }
+    let deserialize = function.module.deserialize
+    
+    // deserialize block
+    if entry.block_data.size > 0 {
+        // TODO It would be better to give an offset into the file and read from there
+        // it would be more efficient and we would not need to keep the block data in memory
+        let bfp = open_memory_as_file(@entry.block_data, "rb")
+
+        deserialize_function_data_2(bfp, entry, deserialize)
+
+        var sz: size_t
+        bfp.read(*sz)
+        if sz > 0 {
+            entry.companion_functions = vector::make(&compiler::Function)
+            for var i in 0..sz {
+                let name = bfp.read_str()
+                let parameters = vector::make(typechecking::NamedParameter)
+                var asz: size_t
+                bfp.read(*asz)
+                for var j in 0..asz {
+                    let pname = bfp.read_str()
+                    let ptype = read_type(bfp, true)
+                    parameters.push([
+                        name = pname,
+                        tpe = ptype
+                    ] !typechecking::NamedParameter)
+                }
+                let ret = read_type(bfp, true)
+
+                var new_entry = [] !&FunctionEntry
+                deserialize_function_data_2(bfp, new_entry, deserialize)
+
+                let function = [
+                    name = name,
+                    module = deserialize.module,
+                    args = parameters,
+                    ret = ret,
+                    block = new_entry.block,
+                    metadata = new_entry.metadata,
+                    constants = new_entry.constants,
+                    ditypes = new_entry.ditypes
+                ] !&compiler::Function
+                entry.companion_functions.push(function)
+                consteval::const_module.result.add_function(name, function)
+            }
+        }
+
+        close(bfp)
+    }
+    function.block = entry.block
+    function.constants = entry.constants
+    function.ditypes = entry.ditypes
+    function.metadata = entry.metadata
+    function.companion_functions = entry.companion_functions
+}
+
+def deserialize_function_data_2(fp: File, entry: &FunctionEntry, deserialize: &Deserialize) {
     entry.block = deserialize_block(fp, deserialize)
 
     var sz: size_t
@@ -442,10 +508,15 @@ def serialize_function(fp: File, value: &scope::Value, state: &Serialize) {
 
     // Function code
     let function = value.function
+    
+    if function {
+        deserialize_function_data(function)
+    }
+
     let pos = fp.tell()
     let sze: size_t = 0
     fp.write(*sze)
-    
+
     serialize_function_data(fp, function, state)
 
     let zero: size_t = 0
@@ -793,6 +864,12 @@ def deserialize_type(fp: File, state: &Deserialize) -> &typechecking::Type {
             var np: typechecking::NamedParameter
             np.name = name
             tpe.parameter_t.push(np)
+        }
+
+        var has_right: bool
+        fp.read(*has_right)
+        if has_right {
+            tpe.tc_right = deserialize_typeref(fp)
         }
 
         /*var loc: parser::SourceLoc
@@ -1498,8 +1575,8 @@ def deserialize_insn(deserialize: &Deserialize, fp: File) -> &compiler::Insn {
                     ] !&compiler::Function
 
                     deserialize.module.result.functions(fname) = function
-                    deserialize.module.imported.add(fname)
                 }
+                deserialize.module.imported.add(fname)
             }
 
         case compiler::InsnKind::BR_UNC
@@ -2066,6 +2143,11 @@ export def define_members(module: &toolchain::Module) {
         val.dependencies = entry.dependencies
         val.dependants = entry.dependants
 
+        let resolved = entry.tpe.resolve()
+        if resolved and resolved.kind == typechecking::TypeKind::TYPE_CONSTRUCTOR {
+            resolve_typeref(deserialize, resolved.tc_right)
+        }
+
         debug::trace("Defined type ", entry.name, ": ", debug::type_to_str(entry.tpe, full_name = true), " (H: ", to_string(entry.hash), ")")
         print_deps(val)
     }
@@ -2128,7 +2210,8 @@ export def define_members(module: &toolchain::Module) {
             constants = entry.constants,
             ditypes = entry.ditypes,
             companion_functions = entry.companion_functions,
-            imported = entry.imported
+            imported = entry.imported,
+            cached_entry = entry
         ] !&compiler::Function
 
         if not entry.polymorph {
@@ -2441,9 +2524,6 @@ export def resolve_types(module: &toolchain::Module) {
                     field.value.tpe = wrapped.id
                 }
 
-                // TODO not sure why this is needed?
-                types_to_resolve.add(reference(tpe.id))
-
             case typechecking::TypeKind::TYPE_CONSTRUCTOR
                 tpe.id = typechecking::next_type_id()
                 typechecking::register(tpe.id, tpe)
@@ -2590,54 +2670,6 @@ export def resolve_types(module: &toolchain::Module) {
             fdef.unmangled, fdef.parameter_t, fdef.return_t, fdef.context, extern = entry.extern,
             type_name = to_string(fdef.name)
         )
-        
-        // deserialize block
-        if entry.block_data.size > 0 {
-            // TODO It would be better to give an offset into the file and read from there
-            // it would be more efficient and we would not need to keep the block data in memory
-            let bfp = open_memory_as_file(@entry.block_data, "rb")
-
-            deserialize_function_data(bfp, entry, deserialize)
-
-            var sz: size_t
-            bfp.read(*sz)
-            if sz > 0 {
-                entry.companion_functions = vector::make(&compiler::Function)
-                for var i in 0..sz {
-                    let name = bfp.read_str()
-                    let parameters = vector::make(typechecking::NamedParameter)
-                    var asz: size_t
-                    bfp.read(*asz)
-                    for var j in 0..asz {
-                        let pname = bfp.read_str()
-                        let ptype = read_type(bfp, true)
-                        parameters.push([
-                            name = pname,
-                            tpe = ptype
-                        ] !typechecking::NamedParameter)
-                    }
-                    let ret = read_type(bfp, true)
-
-                    var new_entry = [] !&FunctionEntry
-                    deserialize_function_data(bfp, new_entry, deserialize)
-
-                    let function = [
-                        name = name,
-                        module = deserialize.module,
-                        args = parameters,
-                        ret = ret,
-                        block = new_entry.block,
-                        metadata = new_entry.metadata,
-                        constants = new_entry.constants,
-                        ditypes = new_entry.ditypes
-                    ] !&compiler::Function
-                    entry.companion_functions.push(function)
-                    consteval::const_module.result.add_function(name, function)
-                }
-            }
-
-            close(bfp)
-        }
     }
 
     // Re-write the types back into deserialize

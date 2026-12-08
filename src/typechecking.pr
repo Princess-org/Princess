@@ -208,7 +208,11 @@ export type Type = struct {
     // These aren't uniqued but always created as is inline
     members: &Vector(StructuralTypeMember)
     // Type constructors save a template of a type
+    // FIXME tc_right should work for all of them in the future when we have alias types
     tc_node: weak &parser::Node
+    // Type aliases of the kind `type X(type T) = &Y(T)` have a pattern
+    // on the right side and the parameters for the left side are stored in paramter_t
+    tc_right: &TypeRef
     // Cache of specialized type constructor
     //cache: &Map(TypeRef, &Type)
     // Type constructor instances have a type and arguments
@@ -476,6 +480,13 @@ def resolve_generic(generic: &Pattern, scpe: &Scope, error_on_fail: bool = true,
             if generic.kind == TypeKind::TYPE_INSTANCE {
                 let type_constructor = resolve(generic.tpe, scpe, error_on_fail, force_compile = force_compile)
                 if not type_constructor /*or not type_constructor.resolve().tc_node*/ { return 0 }
+                
+                let tc_tpe = type_constructor.resolve()
+                if tc_tpe and tc_tpe.tc_right {
+                    var res = resolve_type_instance(make_type_ref(generic), scpe)
+                    return resolve(res, scpe, error_on_fail, force_compile = force_compile)
+                }
+                
                 return type_instance(generic.node, type_constructor, param_ids, scpe, error_on_fail)
             } else if generic.kind == TypeKind::TUPLE {
                 return tuple(param_ids)
@@ -1619,6 +1630,8 @@ export def resolve_fdef(fdef: *FunctionDef, extern: bool = false) {
             tpe.tpe = tpe.resolve(fdef.context.scope, force_compile = true)
         } else if is_type(tpe) {
             resolve_stub_types(tpe.tpe)
+        } else {
+            new_param.tpe = resolve_type_instance(tpe, fdef.context.scope)
         }
         new_params.push(new_param)
     }
@@ -3998,10 +4011,33 @@ export def make_struct_type(fields: &Vector(StructMember), const_fields: &Vector
     struct_tpe.size = offset
     struct_tpe.align = align
     struct_tpe.fields = fields
-    struct_tpe.const_fields = const_fields if const_fields else vector::make(StructMember)
+    struct_tpe.const_fields = (const_fields if const_fields else vector::make(StructMember))
     struct_tpe.field_types = field_types
 
     return struct_tpe
+}
+
+def contains_struct_definition(tpe: &Pattern) -> bool {
+    if not tpe { return false}
+    if tpe.kind == TypeKind::STRUCT or tpe.kind == TypeKind::UNION {
+        return true
+    }
+    if tpe.kind == TypeKind::POINTER or 
+        tpe.kind == TypeKind::REFERENCE or
+        tpe.kind == TypeKind::WEAK_REF or
+        tpe.kind == TypeKind::STATIC_ARRAY or 
+        tpe.kind == TypeKind::ARRAY {
+        return contains_struct_definition(tpe.tpe)
+    }
+    return false
+}
+
+def contains_struct_definition(tpe: &TypeRef) -> bool {
+    if not tpe { return false }
+    if is_type(tpe) { return false }
+    if tpe.name { return false }
+    if tpe.pattern { return contains_struct_definition(tpe.pattern) }
+    return false
 }
 
 def lookup_type_constructor(tc: &parser::Node, node: &parser::Node, state: &State) -> &Type {
@@ -4025,35 +4061,67 @@ def lookup_type_constructor(tc: &parser::Node, node: &parser::Node, state: &Stat
     tpe.defmodule = state.module
     //tpe.cache = map::make(TypeRef, type &Type)
 
+    // TODO This should be the default, we don't need to keep the node at all
+    let tc_right = type_lookup(node, state)
+    if not contains_struct_definition(tc_right) {
+        tpe.tc_right = tc_right
+    }
     return tpe
 }
 
-// This generates concrete functons when refering to type constructors
-/*export def generate_concrete_functions(type_constructor: &Type, tpe: &Type, state: &State) {
-    if consteval::is_static { return }
-    if is_polymorph(tpe) { return }
+def resolve_type_instance(tpe: &TypeRef, scpe: &scope::Scope) -> &TypeRef {
+    return resolve_type_instance(tpe, scpe, map::make(type &TypeRef))
+}
 
-    let functions = get_member_functions(tpe)
-    for var j in 0..vector::length(functions) {
-        let function = functions(j)
+def resolve_type_instance(tpe: &TypeRef, scpe: &scope::Scope, defines: &SMap(type &TypeRef)) -> &TypeRef {
+    if is_type(tpe) { return tpe  }
+    if tpe.name and defines.contains(tpe.name) {
+        return defines(tpe.name)
+    }
+    if tpe.pattern {
+        let pattern = tpe.pattern
+        if pattern.kind == TypeKind::TYPE_INSTANCE {
+            let type_constructor = resolve(pattern.tpe, scpe, error_on_fail = false)
+            if not type_constructor { return tpe }
+            
+            let tc_tpe = type_constructor.resolve()
+            if tc_tpe and tc_tpe.tc_right {
+                if tc_tpe.parameter_t.length != pattern.return_t.length { return tpe }
 
-        let ftpe = copy(function.function)
-        if ftpe.kind != TypeKind::FUNCTION { continue }
+                let defines2 = map::make(type &TypeRef)
+                for var kv in defines {
+                    defines2(kv.key) = kv.value
+                }
+                for var i in 0..tc_tpe.parameter_t.length {
+                    let name = tc_tpe.parameter_t(i).name
+                    let arg = pattern.return_t(i)
+                    defines2(name) = arg
+                }
 
-        let pars = vector::make(NamedParameter)
-        pars.push([ tpe = tpe ] !NamedParameter)
-        
-        replace_type_defs(ftpe.parameter_t, ftpe.return_t, pars, null, state.get_context())
-        ftpe.type_name = mangle_function_name(append_module(ftpe.name, ftpe.module.module), ftpe.parameter_t, context = state.get_context())
-
-        if not is_polymorph(ftpe) {
-            let new_entry = create_type_entry(tpe, function.exported, ftpe, state.get_context())
-            if new_entry {
-                let score, value = scope::get_function_check(state.scope, parser::make_identifier(ftpe.name), pars, false, true, force_compile = true, context = state.context)
+                var res = tc_tpe.tc_right.copy()
+                res = resolve_type_instance(res, scpe, defines2)
+                return res
             }
         }
+
+        if pattern.tpe {
+            pattern.tpe = resolve_type_instance(pattern.tpe, scpe, defines)
+        }
+        if pattern.parameter_t {
+            for var i in 0..pattern.parameter_t.length() {
+                let param = pattern.parameter_t(i)
+                pattern.parameter_t.get(i).tpe = resolve_type_instance(param.tpe, scpe, defines)
+            }
+        }
+        if pattern.return_t {
+            for var i in 0..pattern.return_t.length() {
+                pattern.return_t(i) = resolve_type_instance(pattern.return_t(i), scpe, defines)
+            }
+        }
+        // TODO Fields here
     }
-}*/
+    return tpe
+}
 
 export def type_lookup(node: &parser::Node, state: &State, is_type: bool = false, lookup_default: bool = false) -> &TypeRef {
     var generic = do_type_lookup(node, state, is_type, lookup_default)
@@ -4071,102 +4139,8 @@ export def type_lookup(node: &parser::Node, state: &State, is_type: bool = false
             }
         }
     }
-    
-    
-    /*let type_constructor = get_type_constructor(tpe)
-    if tpe and type_constructor and type_constructor.kind != TypeKind::STUB {
-        let type_name = debug::type_to_str(tpe, full_name = true)
-
-        let _ref = [module = state.get_context(), name = type_name] !TypeRef
-        if not map::contains(type_constructor.cache, _ref) {
-            type_constructor.cache(_ref) = null
-            generate_concrete_functions(type_constructor, tpe, state)
-            type_constructor.cache(_ref) = (tpe if tpe.tc_tpe !* == type_constructor !* else null !&Type)
-        }
-    }*/
-    
-
     return generic
 }
-
-/*
-def convert_ambiguous_expr_to_type(node: &parser::Node, state: &State) -> &Node {
-    if node.kind == parser::NodeKind::STRUCT_LIT and node.value.struct_lit.kwargs.length == 0 {
-        if node.value.struct_lit.args.length == 1 {
-            var res = [ kind = parser::NodeKind::ARRAY_T ] !&parser::Node
-            res.value.t_parr.tpe = convert_ambiguous_expr_to_type(node.value.struct_lit.args(0), state)
-            walk(null, res, state)
-            res.tpe.node = null // This may be needed to avoid a dangling weak reference
-            return res
-        } else {
-            var res = [ kind = parser::NodeKind::TUPLE_T ] !&parser::Node
-            var types = vector::make(type &parser::Node)
-            for var n in node.value.struct_lit.args {
-                types.push(convert_ambiguous_expr_to_type(n, state))
-            }
-            res.value.body = types
-
-            walk(null, res, state)
-            res.tpe.node = null
-            return res
-        }
-    } else if node.kind == parser::NodeKind::PTR {
-        var res = [ kind = parser::NodeKind::PTR_T ] !&parser::Node
-        res.value.t_parr.tpe = convert_ambiguous_expr_to_type(node.value.expr, state)
-
-        walk(null, res, state)
-        res.tpe.node = null
-        return res
-    } else if node.kind == parser::NodeKind::IDENTIFIER {
-        type_lookup(node, state)
-        return node
-    }
-}
-*/
-/*
-def lookup_field_type(node: &parser::Node, state: &State, current_type: &Type, cache: &map::SMap(&Type)) -> &Type {
-    if not node { return null }
-    node.scope = state.scope
-
-    if node.kind == parser::NodeKind::PTR_T or
-        node.kind == parser::NodeKind::REF_T or
-        node.kind == parser::NodeKind::ARRAY_T or
-        node.kind == parser::NodeKind::WEAK_REF_T {
-        
-        var stub: &Type = null
-        let parr = node.value.t_parr.tpe
-        if parr {
-            parr.parent = node
-            if parr.tpe {
-                stub = parr.tpe
-            } else {
-                if parr.kind == parser::NodeKind::IDENTIFIER {
-                    stub = make_stub_type(parr, state)
-                } else {
-                    stub = make_type_raw(TypeKind::STUB)
-                }
-                stub.state = consteval::copy_state(state)
-                stub.module = state.module
-                stub.node = parr
-                parr.tpe = stub
-            }
-        }
-
-        if node.kind == parser::NodeKind::PTR_T {
-            stub = pointer(stub, node.value.t_parr.kw)
-        } else if node.kind == parser::NodeKind::REF_T {
-            stub = reference(stub, node.value.t_parr.kw)
-        } else if node.kind == parser::NodeKind::ARRAY_T {
-            stub = array(stub, node.value.t_parr.kw)
-        } else if node.kind == parser::NodeKind::WEAK_REF_T {
-            stub = weak_reference(stub, node.value.t_parr.kw)
-        }
-        
-        return stub
-    } else {
-        return type_lookup(node, state, current_type, false, cache)
-    }
-}*/
 
 export type TypeTuple = struct {
     ctor: TypeId
@@ -4482,6 +4456,31 @@ def do_type_lookup(node: &parser::Node, state: &State, is_type: bool = false, lo
             args.push(argtpe)
         }
 
+        let tc_tpe = type_constructor.resolve(state.scope, error_on_fail = false, force_compile = lookup_default).resolve()
+        if tc_tpe and tc_tpe.tc_right {
+            // If we find the type constructor and it has a right hand side we do lookup
+            // right here
+            if len != tc_tpe.parameter_t.length {
+                errors::errorn(node, "Type constructor `", 
+                    generic_to_string(type_constructor), "` expects ", 
+                    to_string(tc_tpe.parameter_t.length), " arguments, got ", 
+                    to_string(len)
+                )
+                return null
+            }
+
+            let defines = map::make(type &TypeRef)
+            for var i in 0..tc_tpe.parameter_t.length {
+                let name = tc_tpe.parameter_t(i).name
+                let arg = args(i)
+                defines(name) = arg
+            }
+
+            var res = tc_tpe.tc_right.copy()
+            res = resolve_type_instance(res, state.scope, defines)
+            return res
+        }
+      
         return make_type_ref([ 
             kind = TypeKind::TYPE_INSTANCE, 
             tpe = type_constructor,
