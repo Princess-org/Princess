@@ -17,6 +17,7 @@ import constants
 import io
 import strings
 import serialize
+import codegen
 
 // TODO This belongs in bytecode
 export type Variable = struct {
@@ -829,9 +830,34 @@ def meta_to_debug_value(meta: &Value) -> DebugValue {
     ] !DebugValue
 }
 
+type DebugLocation = struct {
+    line: int
+    column: int
+    scope: &Value
+}
+export def hash(loc: DebugLocation) -> uint64 {
+    return combine_hashes(loc.line !uint64, loc.column !uint64, loc.scope !* !uint64)
+}
+export def == (this: DebugLocation, other: DebugLocation) -> bool {
+    return this.line == other.line and this.column == other.column and this.scope == other.scope
+}
+export def != (this: DebugLocation, other: DebugLocation) -> bool {
+    return not (this == other)
+}
+
+let debug_location_cache = map::make(DebugLocation, type &Value)
+
 export def make_location(node: &parser::Node, state: &State) -> &Value {
     if not node { return null }
     let discope = vector::peek(state.discope) if state.discope.length > 0 else null !&Value
+
+    let loc = [
+        line = node.loc.line,
+        column = node.loc.column,
+        scope = discope
+    ] !DebugLocation
+    var value = debug_location_cache.get_or_default(loc, null)
+    if value { return value }
 
     if not toolchain::debug_sym { return null }
     let debug_values = allocate_ref(DebugParam, 3)
@@ -850,7 +876,9 @@ export def make_location(node: &parser::Node, state: &State) -> &Value {
         name = "DILocation",
         debug_values = debug_values
     ] !&Value
-    return push_meta_for_function(di, state)
+    value = push_meta_for_function(di, state)
+    debug_location_cache(loc) = value
+    return value
 }
 
 export def make_label(state: &State) -> Label {
@@ -1127,7 +1155,7 @@ export def charp_static(global: &Value, state: &State) -> Value {
     return local
 }
 
-export def make_global_string(str: Str, state: &State) -> Value {
+export def make_global_string(str: Str, state: &State, is_function_scoped: bool = true) -> Value {
     let tpe = typechecking::static_array(builtins::char_, str.length() + 1)
 
     let value = [
@@ -1136,7 +1164,7 @@ export def make_global_string(str: Str, state: &State) -> Value {
         tpe = tpe
     ] !&Value
 
-    return make_global_value(tpe, "str", value, state)
+    return make_global_value(tpe, "str", value, state, is_function_scoped = is_function_scoped)
 }
 
 export def charp(str: Str, state: &State) -> Value {
@@ -2469,6 +2497,19 @@ def convert_to(loc: &Value, value: Value, tpe: typechecking::TypeId, state: &Sta
         return convert_variant_to_value(tpe, value, loc, state)
     }
 
+    if tpe.kind == typechecking::TypeKind::BYREF {
+        // Convert value to byref
+        if not value.addr { return NO_VALUE }
+        var addr = @value.addr
+        addr.tpe = pointer(tpe.tpe)
+        return addr
+    }
+    if value.tpe.kind == typechecking::TypeKind::BYREF and tpe.kind != typechecking::TypeKind::BYREF {
+        // Convert byref to value (This can be done by casts I supposed but should not otherwise be attempted by user code)
+        var res = state.load(value.tpe.tpe, load_value(value, loc, state), loc)
+        res = convert_to(loc, res, tpe, state)
+        return res
+    }
     if typechecking::is_ref_or_weak(tpe) and typechecking::equals(value.tpe, builtins::ref_t()) {
         return convert_ref_to_ref(tpe, load_value(value, loc, state), loc, state)
     }
@@ -2896,6 +2937,9 @@ def walk_ArrayLit(node: &parser::Node, state: &State) -> Value {
 }
 
 def walk_ArithmeticOp(node: &parser::Node, insn_kind: InsnKind, tpe: typechecking::TypeId, state: &State) -> Value {
+    if not tpe { return NO_VALUE }
+    if tpe.kind == typechecking::TypeKind::BYREF { tpe = tpe.tpe }
+    
     let loc = make_location(node, state)
     let left = convert_to(node, walk_expression(node.value.bin_op.left, state), tpe, state)
     let right = convert_to(node, walk_expression(node.value.bin_op.right, state), tpe, state)
@@ -2916,6 +2960,7 @@ def walk_ArithmeticOp(node: &parser::Node, insn_kind: InsnKind, tpe: typecheckin
 def walk_USub(node: &parser::Node, state: &State) -> Value {
     let loc = make_location(node, state)
     let tpe = node.tpe
+
     if not tpe { return NO_VALUE }
     var expr = walk_and_load_expression(node.value.expr, state)
 
@@ -3674,7 +3719,15 @@ def walk_Identifier(node: &parser::Node, state: &State) -> Value {
     ] !&Value
 
     if not typechecking::is_function(tpe) {
-        let value = make_address_value(tpe, locv, state)
+        var value = make_address_value(tpe, locv, state)
+        // Turn pointer into address value
+        if tpe.kind == typechecking::TypeKind::BYREF {
+            let loc = make_location(node, state)
+
+            let loaded_value = load_value(@locv, loc, state)
+            return make_address_value(byref(tpe.tpe), loaded_value, state)
+        }
+
         return value
     } else {
         predeclare_function(val.fdef, state.module)
@@ -3923,8 +3976,26 @@ def insert_destructor(value: Value, loc: &Value, state: &State) {
     }
 }
 
+def trace_refcount_operation(state: &State) {
+    if builtins::builtins.fields.contains("DEBUG_REF_CYCLES") and not consteval::is_static {
+        if state.module.module != "std" {
+            state.module.result.add_global("std::total_refcount_operations", [
+                external = true, name = "std::total_refcount_operations", tpe = builtins::uint64_
+            ] !&Global)
+            state.module.imported.add("std::total_refcount_operations")
+        }
+
+        let global = [ kind = ValueKind::GLOBAL, name = "std::total_refcount_operations", tpe = pointer(builtins::uint64_) ] !Value
+        let count = state.load(builtins::uint64_, global)
+        let incr = state.add(builtins::uint64_, count, [ kind = ValueKind::INT, tpe = builtins::uint64_, i = 1 ] !Value)
+        state.store(global, incr)
+    }
+}
+
 def increase_ref_count_of_value(value: Value, loc: &Value, state: &State) {
     if not is_ref_or_weak(value.tpe) { return }
+
+    trace_refcount_operation(state)
     let meta = state.extract_value(pointer(ref_meta()), value, [0], loc)
 
     let ptr_addr = state.ptr_to_int(meta, loc)
@@ -4115,7 +4186,12 @@ def assign_post(n: &parser::Node, l: &parser::Node, value_type: typechecking::Ty
             create_temporary(@ret.addr, @ret, loc, state)
         }*/
         
-        @ret = convert_to(n, @ret, (@l).tpe, state)
+        var ltpe = l.tpe
+        if ltpe and ltpe.kind == typechecking::TypeKind::BYREF {
+            ltpe = ltpe.tpe
+        }
+
+        @ret = convert_to(n, @ret, ltpe, state)
 
         if has_copy_constructor(ret.tpe) {
             let tmp = state.alloca(ret.tpe, loc, no_yield_capture = true)
@@ -4273,11 +4349,16 @@ def walk_AssignEq(node: &parser::Node, state: &State) -> Value {
         case; assert(false)
     }
 
+    var arith_tpe = node.tpe
+    if arith_tpe and arith_tpe.kind == typechecking::TypeKind::BYREF {
+        arith_tpe = arith_tpe.tpe
+    }
+
     let arithmetic = [
         kind = kind,
         loc = node.loc,
         scope = node.scope,
-        tpe = node.tpe
+        tpe = arith_tpe
     ] !&parser::Node
     
     arithmetic.value.bin_op = [
@@ -8913,6 +8994,8 @@ def create_destructor(tpe: &typechecking::Type, value: Value, state: &State) {
         insert_destructor(value, null, state)
     } else if typechecking::is_ref(tpe.tpe) and content_type and not is_interface(content_type) {
         // Decrease ref count
+        trace_refcount_operation(state)
+
         _ref = state.load(tpe.tpe, value)
         state.store(ref_loc, _ref)
         ref_count = state.extract_value(pointer(ref_meta()), _ref, [0])
@@ -10194,7 +10277,7 @@ export def compile(state: &State, is_main: bool, no_cleanup: bool = false) {
     state.function_stack.push(main_function)
 
     if builtins::builtins.fields.contains("DEBUG_REF_CYCLES") {
-        state.file_name_value = make_global_string(state.module.module, state)
+        state.file_name_value = make_global_string(state.module.module, state, is_function_scoped = false)
     }
 
     import_structures(builtins::type_t(), state.module)
