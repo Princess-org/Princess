@@ -448,6 +448,10 @@ def resolve_generic(generic: &Pattern, scpe: &Scope, error_on_fail: bool = true,
             let r = resolve(generic.tpe, scpe, error_on_fail, force_compile = force_compile)
             if generic.tpe and r == 0 { return 0 }
             return pointer(r, generic.kw)
+        case TypeKind::BYREF
+            let r = resolve(generic.tpe, scpe, error_on_fail, force_compile = force_compile)
+            if generic.tpe and r == 0 { return 0 }
+            return byref(r)
         case TypeKind::REFERENCE
             let r = resolve(generic.tpe, scpe, error_on_fail, force_compile = force_compile)
             if generic.tpe and r == 0 { return 0 }
@@ -643,7 +647,7 @@ export def equals(this: &Pattern, other: &Pattern, env: &EqEnv = null) -> bool {
             } else {
                 return false
             }
-        case TypeKind::ARRAY, TypeKind::POINTER, TypeKind::REFERENCE, TypeKind::WEAK_REF
+        case TypeKind::ARRAY, TypeKind::POINTER, TypeKind::REFERENCE, TypeKind::WEAK_REF, TypeKind::BYREF
             return this.kw == other.kw and parameter_equals_single(this.tpe, other.tpe, env)
         case TypeKind::STATIC_ARRAY
             return this.length == other.length and this.kw == other.kw and parameter_equals_single(this.tpe, other.tpe, env)
@@ -716,6 +720,10 @@ def generic_to_string(generic: &Pattern) -> Str {
         }
     } else if generic.kind == TypeKind::REFERENCE {
         return "&" + generic_to_string(generic.tpe) // FIXME *let kw
+    } else if generic.kind == TypeKind::WEAK_REF {
+        return "weak " + generic_to_string(generic.tpe)
+    } else if generic.kind == TypeKind::BYREF {
+        return "ref " + generic_to_string(generic.tpe)
     } else if generic.kind == TypeKind::POINTER {
         return "*" + generic_to_string(generic.tpe) // FIXME &let kw
     } else if generic.kind == TypeKind::ARRAY {
@@ -1367,15 +1375,18 @@ export def is_boolean(tpe: &Type, scope: &scope::Scope) -> bool {
 
 export def is_pointer(tpe: &Type) -> bool {
     if not tpe { return false }
-    return tpe.kind == TypeKind::POINTER or 
-        tpe.kind == TypeKind::BYREF
+    return tpe.kind == TypeKind::POINTER
+}
+
+export def is_byref(tpe: &Type) -> bool {
+    if not tpe { return false }
+    return tpe.kind == TypeKind::BYREF
 }
 
 export def is_ref(tpe: &Type) -> bool {
     if not tpe { return false }
     return tpe.kind == TypeKind::REFERENCE
 }
-
 
 export def is_weak_ref(tpe: &Type) -> bool {
     if not tpe { return false }
@@ -3034,6 +3045,10 @@ export def convert_type_score(a: &Pattern, b: &Type, scpe: &scope::Scope, impl: 
         } else { return -1 }
     }
 
+    if a.kind == TypeKind::BYREF {
+        return convert_type_score(a.tpe, b, scpe, impl)
+    }
+
     if a.kind == TypeKind::TYPE_INSTANCE {
         // Try to resolve a
         let tpe = a.resolve_generic(scpe, error_on_fail = false).resolve()
@@ -3117,6 +3132,10 @@ export def convert_type_score(a: &Type, b: &Type, scpe: &scope::Scope, impl: boo
         return 2
     }
     if a.kind == TypeKind::BYREF {
+        if is_pointer(b) and equals(a.tpe, b.tpe) {
+            return 3
+        }
+        
         if is_ref_or_weak(b) {
             // Reference to byref
             let s = convert_type_score(a.tpe, b.tpe, scpe, impl)
@@ -3447,7 +3466,7 @@ export def is_polymorph(tpe: &TypeRef, scpe: &scope::Scope) -> bool {
         let pattern = tpe.pattern
         if pattern.kind == TypeKind::TYPE_DEF {
             return true
-        } else if pattern.kind == TypeKind::POINTER or
+        } else if pattern.kind == TypeKind::POINTER or pattern.kind == TypeKind::BYREF or
             pattern.kind == TypeKind::STATIC_ARRAY or pattern.kind == TypeKind::ARRAY {
             return is_polymorph(pattern.tpe, scpe)
         } else if pattern.kind == TypeKind::REFERENCE {
@@ -3513,6 +3532,18 @@ export def is_polymorph(args: &Vector(NamedParameterPre), scpe: &scope::Scope) -
         }
     }
     return false
+}
+
+def ensure_byref(tpe: &Type) -> TypeId {
+    if not tpe { return 0 }
+    if tpe.kind == TypeKind::BYREF { return tpe.id }
+    if tpe.kind == TypeKind::REFERENCE or 
+        tpe.kind == TypeKind::WEAK_REF or 
+        tpe.kind == TypeKind::POINTER {
+        
+        return byref(tpe.tpe)
+    }
+    return byref(tpe.id)
 }
 
 // NOTE: This function mutates param_a and return_t, watch out!
@@ -3585,8 +3616,12 @@ export def replace_type_defs(
         }*/
 
         if replace {
-            if is_polymorph(left.tpe, scpe)  {
-                left.tpe = make_type_ref(rtpe)
+            if is_polymorph(left.tpe, scpe) {
+                if left.tpe and left.tpe.pattern and left.tpe.pattern.kind == TypeKind::BYREF {
+                    left.tpe = make_type_ref(ensure_byref(rtpe))
+                } else {
+                    left.tpe = make_type_ref(rtpe)
+                }
             } else {
                 left.tpe = make_type_ref(left.tpe.copy().resolve(scpe, force_compile = true))
             }
@@ -4797,7 +4832,11 @@ def implicit_conversion(node: &parser::Node, tpe: TypeId, state: &State) {
         (@node.value.expr).kind == parser::NodeKind::INTEGER) {
 
         // TODO For integers we need to check the boundaries
-        // TODO What about stuff like --10? I mean its kinda useless but for completeness
+        // TODO What about stuff like --10? I mean its kinda useless but for completenes
+
+        if tpe and tpe.kind == TypeKind::BYREF {
+            errors::errorn(node, "Can't convert expression to byref parameter")
+        }
 
         node.tpe = tpe
     } else if is_function_pointer(tpe) and 
@@ -7260,7 +7299,11 @@ def walk_Ptr(node: &parser::Node, state: &State) {
         }
     }
 
-    node.tpe = pointer(tpe, tpe.resolve().kw)
+    if tpe.kind == TypeKind::BYREF {
+        node.tpe = pointer(tpe.tpe)
+    } else {
+        node.tpe = pointer(tpe, tpe.resolve().kw)
+    }
 
     /*if tpe and tpe.kind == TypeKind::TYPE or tpe.may_be_type {
         node.tpe.may_be_type = convert_ambiguous_expr_to_type(node, state).tpe
@@ -7423,6 +7466,12 @@ def walk_MemberAccess(node: &parser::Node, state: &State) {
             errors::errorn(node, "Unknown field `", last_ident_to_str(right), "` on type ", debug::type_to_str(left.tpe))
         }
         return
+    } else if is_byref(tpe) {
+        if walk_MemberAccess_aggregate(node, false, state) { return }
+        if not walk_MemberAccess_ucs(node, state) {
+            errors::errorn(node, "Unknown field `", last_ident_to_str(right), "` on type ", debug::type_to_str(left.tpe))
+        }
+        return
     }
 
     walk_MemberAccess_aggregate(node, true, state)
@@ -7431,8 +7480,9 @@ def walk_MemberAccess(node: &parser::Node, state: &State) {
 def walk_MemberAccess_aggregate(node: &parser::Node, ucs: bool, state: &State) -> bool {
     let right = node.value.bin_op.right
     let left = node.value.bin_op.left
-    let tpe = left.tpe
+    var tpe = left.tpe
     if not tpe { return false }
+    if is_byref(tpe) { tpe = tpe.tpe }
 
     if tpe.kind == TypeKind::STRUCT or tpe.kind == TypeKind::UNION {
         let name = last_ident_to_str(right)
