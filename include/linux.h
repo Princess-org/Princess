@@ -17,6 +17,8 @@ MACOS specific
 
 #ifndef _WIN32
 #ifndef __APPLE__
+    #define _XOPEN_SOURCE 700
+    #define _DEFAULT_SOURCE
     #include <linux/limits.h>
 #endif
     #include <sys/stat.h>
@@ -24,11 +26,13 @@ MACOS specific
     #include <sys/wait.h>
     #include <sys/mman.h>
     #include <sys/types.h>
+    #include <sys/syscall.h>
     #include <unistd.h>
     #include <termios.h>
     #include <stdlib.h>
     #include <dlfcn.h>
     #include <fcntl.h>
+    #include <ftw.h>
 #ifdef __APPLE__
     #include <libelf/libelf.h>
 #endif
