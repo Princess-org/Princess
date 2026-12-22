@@ -18,10 +18,22 @@ import io
 import strings
 import serialize
 import codegen
+import intern
+
+let FREE    = intern("free")
+let MALLOC  = intern("malloc")
+let MEMCPY  = intern("memcpy")
+let CALLOC  = intern("calloc")
+let ABORT   = intern("abort")
+let FPRINTF = intern("fprintf")
+let STRCMP  = intern("strcmp")
+let STRLEN  = intern("strlen")
+
+let ENV     = intern("__env")
 
 // TODO This belongs in bytecode
 export type Variable = struct {
-    name: Str
+    name: Symbol
     tpe: typechecking::TypeId
     size: uint64 // Size in bytes, multiple of 8
     stack_index: uint64
@@ -33,14 +45,14 @@ export type Variable = struct {
 export type Program = struct {
     name: Str
     start_offset: uint64
-    globals: &Vector(Str)
+    globals: &Vector(Symbol)
     call_signatures: &Vector(typechecking::Signature)
     max_stack_size: uint64
     locals_size: uint64
     code: &Vector(uint8)
     retvalue_size: uint64
-    capture_names: &Map(uint64, Str)
-    captures: &SMap(type *)
+    capture_names: &Map(uint64, Symbol)
+    captures: &Map(Symbol, type *)
 }
 
 export type State = struct {
@@ -57,7 +69,7 @@ export type State = struct {
     // Vector of Value
     discope: &Vector(&Value)
     // Used by evalx
-    globals: &SMap(*)
+    globals: &Map(Symbol, *)
     mem: &arena::Arena
     scope: weak &scope::Scope
     // Destructor function
@@ -119,7 +131,8 @@ export type Value = struct {
     kind: ValueKind
     metadata: bool
     distinct: bool
-    name: Str
+    symbol: Symbol
+    str: Str
     i: int64
     f: double
     s: &[char]
@@ -138,9 +151,9 @@ export type Value = struct {
 }
 
 export def hash(value: Value) -> uint64 {
-    var h = value.tpe.stable_hash()
+    //var h = value.tpe.stable_hash() // I thought this was a bug?
     let d: uint64 = @(*value.i !*uint64) // TODO add hash for double
-    h = combine_hashes(value.kind !uint64, value.i !uint64, d, hash(value.name))
+    var h = combine_hashes(value.kind !uint64, value.i !uint64, d, value.symbol !uint64, hash(value.str))
     if value.s { 
         h = combine_hashes(h, md5::high(md5::md5(to_string(value.s)))) 
     }
@@ -407,9 +420,9 @@ export type InsnCall = struct {
     proto: &[typechecking::NamedParameter]
 }
 
-export def call(ref state: State, name: Str, tpe: typechecking::TypeId, args: &[Value], loc: &Value = null) -> Value {
+export def call(ref state: State, name: Symbol, tpe: typechecking::TypeId, args: &[Value], loc: &Value = null) -> Value {
     assert name
-    let name_v = [ kind = ValueKind::GLOBAL, name = name ] !Value
+    let name_v = [ kind = ValueKind::GLOBAL, symbol = name ] !Value
     return call(state, name_v, tpe, args, parser::InlineSpecifier::NONE, null, loc)
 }
 
@@ -418,7 +431,7 @@ export def call(ref state: State, name_v: Value, tpe: typechecking::TypeId, args
     var func: &Function
     var do_inline = inline == parser::InlineSpecifier::INLINE
     if name_v.kind == ValueKind::GLOBAL {
-        let name = name_v.name
+        let name = name_v.symbol
         func = state.module.result.functions.get_or_default(name, null)
         if func {
             if func.value {
@@ -530,11 +543,11 @@ export type Block = struct {
     next: &Block
 }
 
-type Snapshot = &Vector(&SMap(int))
+type Snapshot = &Vector(&Map(Symbol, int))
 
 def take_snapshot(function: &Function) {
 
-    let compiled = map::make(int) 
+    let compiled = map::make(Symbol, int) 
     let current = function.current_snapshot
     for var scpe in current {
         compiled.put_all(scpe)
@@ -554,8 +567,8 @@ export type Function = struct {
 
     // True if we have C style varargs
     varargs: bool
-    name: Str
-    unmangled: Str
+    name: Symbol
+    unmangled: Symbol
     fdef: typechecking::FunctionDef
     // Vector of typechecking::NamedParameter
     args: &Vector(typechecking::NamedParameter) // TODO get rid of these two, we have an fdef
@@ -570,21 +583,21 @@ export type Function = struct {
     // used by eval to preallocate an array
     max_stack: uint64
 
-    locals: &SMap(typechecking::TypeId)
+    locals: &Map(Symbol, typechecking::TypeId)
     has_defer: bool
     defers: typechecking::TypeId
     env: typechecking::TypeId
 
     // This is a map of local variables that are defined at that point
-    function_locals: &SSet
+    function_locals: &Set(Symbol)
 
     // Generators
     context: typechecking::TypeId
     optional: &typechecking::TypeRef
-    all_locals: &SMap(typechecking::TypeId)
+    all_locals: &Map(Symbol, typechecking::TypeId)
     // This is the current scope that needs to be freed by the jump index
     current_snapshot: Snapshot
-    snapshots: &Vector(&SMap(int))
+    snapshots: &Vector(&Map(Symbol, int))
 
     has_yield: bool
     yield_index: int
@@ -607,7 +620,7 @@ export type Function = struct {
     
     meta_hash: uint64
     metadata: &SMap(&Value)
-    constants: &SMap(&Global)
+    constants: &Map(Symbol, &Global)
     ditypes: &Set(typechecking::TypeId)
     companion_functions: &Vector(&Function)
 
@@ -630,9 +643,9 @@ def add_companion(function: &Function, other: &Function) {
 
 // TODO Maybe move this into module
 export type Result = struct {
-    functions: &SMap(&Function)
-    structures: &SMap(typechecking::TypeId)
-    globals: &SMap(&Global)
+    functions: &Map(Symbol, &Function)
+    structures: &Map(Symbol, typechecking::TypeId)
+    globals: &Map(Symbol, &Global)
     metadata: &SMap(&Value)
 
     finalizer: &typechecking::FunctionDef
@@ -642,12 +655,13 @@ export type Result = struct {
     ditypes: &Set(typechecking::TypeId)
 }
 
-export def add_function(result: &Result, name: Str, function: &Function) {
+
+export def add_function(result: &Result, name: Symbol, function: &Function) {
     assert name
     result.functions(name) = function
 }
 
-export def add_global(result: &Result, name: Str, global: &Global) {
+export def add_global(result: &Result, name: Symbol, global: &Global) {
     assert name
     result.globals(name) = global
 }
@@ -657,7 +671,7 @@ export type Global = struct {
     dllexport: bool
     external: bool
     private: bool
-    name: Str
+    name: Symbol
     tpe: typechecking::TypeId
     value: &Value
     line: int
@@ -791,7 +805,7 @@ def make_meta(ref state: State) -> &Value {
     state.meta_counter += 1
     let value = [
         kind = ValueKind::METADATA,
-        name = s
+        str = s
     ] !&Value
     return value
 }
@@ -799,7 +813,7 @@ def make_meta(ref state: State) -> &Value {
 def push_meta(meta: &Value, ref state: State, function_local: bool = false) -> &Value {
     if function_local { return push_meta_for_function(meta, state) }
     let val = make_meta(state)
-    state.module.result.metadata((@val).name) = meta
+    state.module.result.metadata(val.str) = meta
     return val
 }
 
@@ -815,8 +829,9 @@ def push_meta_for_function(meta: &Value, ref state: State) -> &Value {
         fun.metadata = map::make(type &Value)
         fun.meta_hash = hash(fun.name)
     }
-    value.name = "!F_" + strings::int_to_hex_str(fun.meta_hash, prefix = false) + "_" + fun.metadata.size
-    fun.metadata(value.name) = meta
+
+    value.str = "!F_" + strings::int_to_hex_str(fun.meta_hash, prefix = false) + "_" + fun.metadata.size
+    fun.metadata(value.str) = meta
     return value
 }
 
@@ -826,7 +841,7 @@ def meta_to_debug_value(meta: &Value) -> DebugValue {
     assert meta.kind == ValueKind::METADATA
     return [
         kind = DebugValueKind::METADATA,
-        name = (@meta).name
+        name = meta.str
     ] !DebugValue
 }
 
@@ -873,7 +888,7 @@ export def make_location(node: &parser::Node, ref state: State) -> &Value {
     
     let di = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DILocation",
+        str = "DILocation",
         debug_values = debug_values
     ] !&Value
     value = push_meta_for_function(di, state)
@@ -905,7 +920,7 @@ export def push_insn(insn: &Insn, ref state: State) {
     insns.push(insn)
 }
 
-def push_local_var(name: Str, tpe: typechecking::TypeId, function: &Function) {
+def push_local_var(name: Symbol, tpe: typechecking::TypeId, function: &Function) {
     if function.has_yield {
         let index = function.all_locals.size !int + 1
         function.all_locals(name) = tpe
@@ -927,14 +942,14 @@ def push_alloca(insn: &Insn, ref state: State, no_yield_capture: bool = false) {
     if current_function.has_yield and not no_yield_capture {
         let ret = insn.value.alloca.ret
         let index = current_function.all_locals.size !int + 1
-        push_local_var(ret.name, ret.tpe, current_function)
+        push_local_var(ret.symbol, ret.tpe, current_function)
         ret.tpe = pointer(ret.tpe)
 
         let gep = make_insn(InsnKind::GETELEMENTPTR)
         gep.value.gep = [
             ret = ret,
             tpe = current_function.context,
-            value = [ kind = ValueKind::LOCAL, tpe = pointer(current_function.context), name = "__context"] !Value,
+            value = [ kind = ValueKind::LOCAL, tpe = pointer(current_function.context), symbol = CONTEXT] !Value,
             index = [make_int_value(0), make_int_value(index)]
         ] !InsnGetElementPtr
         allocas.push(gep)
@@ -943,7 +958,9 @@ def push_alloca(insn: &Insn, ref state: State, no_yield_capture: bool = false) {
     }
 }
 
-def push_declare_arg(node: &parser::Node, val: Value, name: Str, arg: int, ref state: State) {
+let DEBUG_DECLARE = intern("llvm.dbg.declare")
+
+def push_declare_arg(node: &parser::Node, val: Value, name: Symbol, arg: int, ref state: State) {
     if not toolchain::debug_sym { return }
     var line = node.loc.line
     let discope = vector::peek(state.discope) if state.discope.length > 0 else null !&Value
@@ -956,7 +973,7 @@ def push_declare_arg(node: &parser::Node, val: Value, name: Str, arg: int, ref s
     }
 
     debug_values(0) = [
-        name = "name", value = [ kind = DebugValueKind::STRING, s = name ] !DebugValue
+        name = "name", value = [ kind = DebugValueKind::STRING, s = name.to_owned() ] !DebugValue
     ] !DebugParam
     debug_values(1) = [
         name = "scope", value = meta_to_debug_value(discope)
@@ -978,7 +995,7 @@ def push_declare_arg(node: &parser::Node, val: Value, name: Str, arg: int, ref s
 
     let value = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DILocalVariable",
+        str = "DILocalVariable",
         debug_values = debug_values
     ] !&Value
 
@@ -991,20 +1008,20 @@ def push_declare_arg(node: &parser::Node, val: Value, name: Str, arg: int, ref s
     args(2) = [
         metadata = true,
         kind = ValueKind::DEBUG_INFO,
-        name = "DIExpression",
+        str = "DIExpression",
         debug_values = [] ![DebugParam]
     ] !Value
 
     let call = make_insn_dbg(InsnKind::CALL, make_location(node, state))
     (@call).value.call = [
-        name = [ kind = ValueKind::GLOBAL, name = "llvm.dbg.declare" ] !Value,
+        name = [ kind = ValueKind::GLOBAL, symbol = DEBUG_DECLARE ] !Value,
         ret = NO_VALUE,
         args = args
     ] !InsnCall
     push_insn(call, state)
 }
 
-def push_declare(node: &parser::Node, val: Value, name: Str, ref state: State) {
+def push_declare(node: &parser::Node, val: Value, name: Symbol, ref state: State) {
     push_declare_arg(node, val, name, -1, state)
 }
 
@@ -1028,11 +1045,11 @@ export def make_address_value(tpe: typechecking::TypeId, addr: &Value, ref state
 
 export def make_local_value(tpe: typechecking::TypeId, addr: &Value, ref state: State) -> Value {
     let cnt = state.current_block.counter
-    let s = to_string(cnt)
+    let s = strings::to_string(cnt)
     state.current_block.counter += 1
     return [
         kind = ValueKind::LOCAL,
-        name = s,
+        symbol = intern(s),
         i = cnt + 1, // We start at 1 because 0 means its a named variable
         tpe = tpe,
         addr = addr
@@ -1045,7 +1062,7 @@ export def make_named_local(tpe: typechecking::TypeId, addr: &Value, ref state: 
 
     return [
         kind = ValueKind::LOCAL,
-        name = name,
+        symbol = intern(name),
         tpe = tpe,
         addr = addr
     ] !Value
@@ -1055,7 +1072,7 @@ export def make_global_name(name: Str, ref state: State, is_function_scoped: boo
     var ret: Str
     let current_function = state.current_function()
     if is_function_scoped and current_function {
-        ret = "__f::" + current_function.name + "::"
+        ret = "__f::" + current_function.name.to_view() + "::"
     } else {
         ret = state.module.module + "::"
     }
@@ -1065,11 +1082,11 @@ export def make_global_name(name: Str, ref state: State, is_function_scoped: boo
 }
 
 export def make_global_value(tpe: typechecking::TypeId, name: Str, value: &Value, ref state: State, private: bool = true, is_function_scoped: bool = true) -> Value {
-    name = make_global_name(name, state, is_function_scoped)
+    let symbol = intern(make_global_name(name, state, is_function_scoped))
 
     let global = [
         private = private,
-        name = name,
+        name = symbol,
         tpe = tpe,
         value = value,
         line = -1,
@@ -1080,9 +1097,9 @@ export def make_global_value(tpe: typechecking::TypeId, name: Str, value: &Value
         let current_function = state.current_function()
         if current_function {
             if not current_function.constants { 
-                current_function.constants = map::make(Str, &Global)
+                current_function.constants = map::make(Symbol, &Global)
             }
-            current_function.constants(name) = global
+            current_function.constants(symbol) = global
         }
     }
 
@@ -1093,7 +1110,7 @@ export def make_global_value(tpe: typechecking::TypeId, name: Str, value: &Value
 
     return [
         kind = ValueKind::GLOBAL,
-        name = name,
+        symbol = symbol,
         tpe = typechecking::pointer(tpe),
         addr = null
     ] !Value
@@ -1173,7 +1190,7 @@ export def charp(str: Str, ref state: State) -> Value {
 
 def push_scope(node: &parser::Node, ref state: State) {
     if state.current_function.has_yield {
-        state.current_function.current_snapshot.push(map::make(int))
+        state.current_function.current_snapshot.push(map::make(Symbol, int))
     }
 
     if not toolchain::debug_sym { return }
@@ -1195,7 +1212,7 @@ def push_scope(node: &parser::Node, ref state: State) {
 
     let dilexical = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DILexicalBlock",
+        str = "DILexicalBlock",
         distinct = true,
         debug_values = debug_values
     ] !&Value
@@ -1220,8 +1237,8 @@ export def add_return_and_args(function: &Function) {
     let fdef = function.fdef
     let tpe = fdef.to_type().resolve()
 
-    assert fdef.name.length() > 0
-    assert fdef.unmangled.length() > 0
+    assert fdef.name
+    assert fdef.unmangled
 
     function.name = fdef.name
     function.unmangled = fdef.unmangled
@@ -1275,13 +1292,12 @@ def make_return_type(rtpe: &typechecking::Type, module: &toolchain::Module) -> t
     for var i in 0..length {
         let t = rtpe.return_t(i)
         // TODO Add an underscore in front for the debugger
-        let name = to_string(i)
-
+        let name = intern(to_string(i))
         fields.push([ name = name, tpe = t ] !typechecking::StructMember)
     }
 
     let struct_type = typechecking::make_struct_type(fields)
-    struct_type.type_name = "__ret::" + debug::type_to_str(rtpe, full_name = true)
+    struct_type.type_name = intern("__ret::" + debug::type_to_str(rtpe, full_name = true))
     struct_type.id = typechecking::next_type_id()
     struct_type.is_literal = true
     typechecking::register_internal(struct_type.id, struct_type)
@@ -1294,7 +1310,8 @@ def make_return_type(rtpe: &typechecking::Type, module: &toolchain::Module) -> t
 
 def import_structure(tpe: &typechecking::Type, module: &toolchain::Module) {
     if not tpe { return }
-    let name = debug::type_to_str(tpe, full_name = true)
+    // TODO This is quite slow
+    let name = intern(debug::type_to_str(tpe, full_name = true))
     if not module.result.structures.contains(name) {
         module.result.structures(name) = tpe.id
         let fields = tpe.fields
@@ -1343,7 +1360,7 @@ export def import_structures(tpe: &typechecking::Type, module: &toolchain::Modul
     }
 }
 
-def import_cstd_function(name: Str, ref state: State) {
+def import_cstd_function(name: Symbol, ref state: State) {
     let cstd_module = toolchain::find_module("cstd")
     if not cstd_module { return }
 
@@ -1760,11 +1777,15 @@ def convert_ref_to_ptr(tpe: typechecking::TypeId, value: Value, loc: &Value, ref
 
 // Reference metadata struct
 var _ref_meta: &typechecking::Type
+
+let refcount = intern("refcount")
+let weakcount = intern("weakcount")
+
 export def ref_meta -> typechecking::TypeId {
     if not _ref_meta {
         let args = vector::make(typechecking::StructMember)
-        args.push([ tpe = builtins::int64_, name = "refcount" ] !typechecking::StructMember)
-        args.push([ tpe = builtins::int64_, name = "weakcount" ] !typechecking::StructMember)
+        args.push([ tpe = builtins::int64_, name = refcount] !typechecking::StructMember)
+        args.push([ tpe = builtins::int64_, name = weakcount ] !typechecking::StructMember)
         _ref_meta = typechecking::make_struct_type(args)
         _ref_meta.id = typechecking::next_type_id()
         _ref_meta.is_literal = true
@@ -1778,7 +1799,7 @@ def convert_value_to_ref(tpe: typechecking::TypeId, value: Value, loc: &Value, r
         value = convert_to(loc, value, tpe.tpe, state)
     }
 
-    import_cstd_function("malloc", state)
+    import_cstd_function(MALLOC, state)
     //add_type_meta(tpe, state)
 
     var is_null = false
@@ -1796,7 +1817,7 @@ def convert_value_to_ref(tpe: typechecking::TypeId, value: Value, loc: &Value, r
         // create ref counts
         let args1 = allocate_ref(Value, 1)
         args1(0) = [ kind = ValueKind::INT, tpe = builtins::int64_, i = ref_meta().resolve().size] !Value
-        var call1_ret = state.call("malloc", pointer(builtins::int8_), args1, loc)
+        var call1_ret = state.call(MALLOC, pointer(builtins::int8_), args1, loc)
         call1_ret = state.bitcast(pointer(ref_meta()), call1_ret, loc)
         refcount = state.gep(pointer(builtins::int64_), ref_meta(), call1_ret, [make_int_value(0), make_int_value(0)], loc)
         let weakcount = state.gep(pointer(builtins::int64_), ref_meta(), call1_ret, [make_int_value(0), make_int_value(1)], loc)
@@ -1830,7 +1851,7 @@ def convert_value_to_ref(tpe: typechecking::TypeId, value: Value, loc: &Value, r
         let call2_ret = make_local_value(typechecking::pointer(builtins::int8_), null, state)
         let call2 = make_insn_dbg(InsnKind::CALL, loc)
         call2.value.call = [
-            name = [ kind = ValueKind::GLOBAL, name = "malloc" ] !Value,
+            name = [ kind = ValueKind::GLOBAL, symbol = MALLOC ] !Value,
             ret = call2_ret,
             args = args2
         ] !InsnCall
@@ -1847,7 +1868,7 @@ def convert_value_to_ref(tpe: typechecking::TypeId, value: Value, loc: &Value, r
             value = state.load(value.tpe, ret, loc)
             state.store(value_loc, value, loc)
         } else if is_array(value.tpe) {
-            import_cstd_function("memcpy", state)
+            import_cstd_function(MEMCPY, state)
 
             var size = NO_VALUE
             var data = NO_VALUE
@@ -1858,8 +1879,8 @@ def convert_value_to_ref(tpe: typechecking::TypeId, value: Value, loc: &Value, r
                 let size_in_bytes = state.mul(builtins::int64_, size, [ kind = ValueKind::INT, tpe = builtins::int64_, i = value.tpe.tpe.resolve().size ] !Value, loc)
                 data = state.extract_value(pointer(value.tpe.tpe), value, [1], loc)
                 let ptr_i8 = state.bitcast(pointer(builtins::int8_), data, loc)
-                let new_ptr_i8 = state.call("malloc", pointer(builtins::int8_), [size_in_bytes], loc)
-                state.call("memcpy", pointer(builtins::int8_), [new_ptr_i8, ptr_i8, size_in_bytes], loc)
+                let new_ptr_i8 = state.call(MALLOC, pointer(builtins::int8_), [size_in_bytes], loc)
+                state.call(MEMCPY, pointer(builtins::int8_), [new_ptr_i8, ptr_i8, size_in_bytes], loc)
                 new_ptr = state.bitcast(pointer(value.tpe.tpe), new_ptr_i8, loc)
                 value = [ kind = ValueKind::UNDEF, tpe = value.tpe ] !Value
                 value = state.insert_value(value.tpe, value, size, [0], loc)
@@ -1870,7 +1891,7 @@ def convert_value_to_ref(tpe: typechecking::TypeId, value: Value, loc: &Value, r
                 size = [ kind = ValueKind::INT, tpe = builtins::int64_, i = value.tpe.resolve().length ] !Value
                 let size_in_bytes = [ kind = ValueKind::INT, tpe = builtins::int64_, i = value.tpe.resolve().size ] !Value
                 let ptr_i8 = state.bitcast(pointer(builtins::int8_), @value.addr, loc)
-                state.call("memcpy", pointer(builtins::int8_), [call2_ret, ptr_i8, size_in_bytes], loc)
+                state.call(MEMCPY, pointer(builtins::int8_), [call2_ret, ptr_i8, size_in_bytes], loc)
                 new_ptr = state.bitcast(pointer(value.tpe), call2_ret, loc)
                 value = state.load(value.tpe, new_ptr, loc)
                 state.store(value_loc, value, loc)
@@ -1999,10 +2020,10 @@ def convert_value_to_ref(tpe: typechecking::TypeId, value: Value, loc: &Value, r
         insert_destructor(ptr, loc, state)
     }*/
 
-    if builtins::builtins.fields.contains("DEBUG_REF_CYCLES") and not consteval::is_static {
+    if builtins::builtins.fields.contains(debug_ref_cycles) and not consteval::is_static {
         var line = -1
         if loc {
-            let di = state.current_function().metadata(loc.name)
+            let di = state.current_function().metadata(loc.symbol.to_owned())
             line = di.debug_values(0).value.i !int
         }
         let linev = make_int_value(line) 
@@ -2713,7 +2734,7 @@ def walk_StructLitUnion(node: &parser::Node, ref state: State) -> Value {
 
 // TODO add loc to this
 def locals_to_insert_value(value: &Value, ref state: State) {
-    import_cstd_function("malloc", state)
+    import_cstd_function(MALLOC, state)
 
     var aref = is_ref(value.tpe)
     let reftpe = value.tpe
@@ -3283,6 +3304,8 @@ def insert_call(
     }
 }
 
+let DATA = intern("__data")
+
 // TODO Refactor this
 def walk_Call(node: &parser::Node, ref state: State) -> Value {
     let loc = make_location(node, state)
@@ -3487,13 +3510,13 @@ def walk_Call(node: &parser::Node, ref state: State) -> Value {
         if arg.value == null { continue }
 
         if arg.value.kind == ValueKind::GLOBAL {
-            if not map::contains(state.module.result.globals, arg.value.name) {
-                let global = left.svalue.node.module.result.globals(arg.value.name)
+            if not map::contains(state.module.result.globals, arg.value.symbol) {
+                let global = left.svalue.node.module.result.globals(arg.value.symbol)
                 global.value = null
                 global.external = true
 
-                state.module.result.add_global(arg.value.name, global)
-                state.module.imported.add(arg.value.name)
+                state.module.result.add_global(arg.value.symbol, global)
+                state.module.imported.add(arg.value.symbol)
             }
 
             let ret = make_local_value(arg.tpe, null, state)
@@ -3577,7 +3600,7 @@ def walk_Call(node: &parser::Node, ref state: State) -> Value {
 
         name_v = [
             kind = ValueKind::GLOBAL,
-            name = name
+            symbol = name
         ] !Value
     }
 
@@ -3638,7 +3661,7 @@ def walk_Call(node: &parser::Node, ref state: State) -> Value {
         for var i in 0..proto.size {
             proto2(i + 1) = proto(i)
         }
-        proto2(0) = [ name = "__data", tpe = typechecking::reference(0) ] !typechecking::NamedParameter
+        proto2(0) = [ name = DATA, tpe = typechecking::reference(0) ] !typechecking::NamedParameter
 
         insert_call(node, call_v, args2, proto2, ret, varargs_loc, addr, loc, multiple_returns, state)
 
@@ -3718,7 +3741,7 @@ def walk_Identifier(node: &parser::Node, ref state: State) -> Value {
 
     let locv = [
         kind = kind,
-        name = name,
+        symbol = name,
         tpe = typechecking::pointer(tpe),
         volatile = val.volatile
     ] !&Value
@@ -3737,10 +3760,10 @@ def walk_Identifier(node: &parser::Node, ref state: State) -> Value {
         predeclare_function(val.fdef, state.module)
         state.module.imported.add(val.fdef.name)
         
-        locv.name = val.fdef.name
+        locv.symbol = val.fdef.name
         let value = [ 
             kind = ValueKind::LOCAL,    
-            name = name, 
+            symbol = name, 
             tpe = tpe, 
             addr = locv
         ] !Value
@@ -3833,7 +3856,7 @@ def insert_destructors(scpe: &scope::Scope, loc: &Value, ref state: State) {
         //print("Destroyed: ", name + " in scope: ", scpe !*, "\n")
 
         if state.current_function and not map::contains(state.current_function.function_locals, name) { continue }
-        insert_destructor([ kind = ValueKind::LOCAL, tpe = pointer(value.tpe.resolve(scpe)), name = name ] !Value, loc, state)
+        insert_destructor([ kind = ValueKind::LOCAL, tpe = pointer(value.tpe.resolve(scpe)), symbol = name ] !Value, loc, state)
     }
 
     keys = map::reverse_keys(scpe.fields)
@@ -3847,20 +3870,20 @@ def insert_destructors(scpe: &scope::Scope, loc: &Value, ref state: State) {
         var kind = ValueKind::LOCAL
         if value.global { kind = ValueKind::GLOBAL }
         if state.current_function and not map::contains(state.current_function.function_locals, name) { continue }
-        insert_destructor([ kind = kind, tpe = pointer(value.tpe.resolve(scpe)), name = name ] !Value, loc, state)
+        insert_destructor([ kind = kind, tpe = pointer(value.tpe.resolve(scpe)), symbol = name ] !Value, loc, state)
     }
 
     if scpe.is_function and scpe.underscore {
         insert_destructor([ 
             kind = ValueKind::LOCAL, 
             tpe = pointer(scpe.underscore.tpe.resolve(scpe)), 
-            name = scpe.underscore.assembly_name(state) 
+            symbol = scpe.underscore.assembly_name(state) 
         ] !Value, loc, state)
     }
 }
 
 def check_clear_ref_meta(meta_ptr: Value, loc: &Value, ref state: State) {
-    import_cstd_function("free", state)
+    import_cstd_function(FREE, state)
 
     let meta = state.load(ref_meta(), meta_ptr, loc)
     let cnt = state.extract_value(builtins::int64_, meta, [1], loc)
@@ -3875,7 +3898,7 @@ def check_clear_ref_meta(meta_ptr: Value, loc: &Value, ref state: State) {
 
     // Free reference metadata
     let ref_count_i8_ptr = state.bitcast(pointer(builtins::int8_), meta_ptr)
-    state.call("free", 0, [ref_count_i8_ptr])
+    state.call(FREE, 0, [ref_count_i8_ptr])
 
     let if_false = make_label(state)
     let br_unc = make_insn_dbg(InsnKind::BR_UNC, loc)
@@ -3974,22 +3997,25 @@ def insert_destructor(value: Value, loc: &Value, ref state: State) {
         state.call(dtor_name, 0, [value], loc)
 
         // If we insert a destructor the variable doesn't need to be freed anymoree
-        if value.name and state.current_function.has_yield {
-            state.current_function.current_snapshot.peek().remove(value.name)
+        if value.symbol and state.current_function.has_yield {
+            state.current_function.current_snapshot.peek().remove(value.symbol)
         }
     }
 }
 
+let debug_ref_cycles = intern("DEBUG_REF_CYCLES")
+let total_refcount_operations = intern("std::total_refcount_operations")
+
 def trace_refcount_operation(ref state: State) {
-    if builtins::builtins.fields.contains("DEBUG_REF_CYCLES") and not consteval::is_static {
+    if builtins::builtins.fields.contains(debug_ref_cycles) and not consteval::is_static {
         if state.module.module != "std" {
-            state.module.result.add_global("std::total_refcount_operations", [
-                external = true, name = "std::total_refcount_operations", tpe = builtins::uint64_
+            state.module.result.add_global(total_refcount_operations, [
+                external = true, name = total_refcount_operations, tpe = builtins::uint64_
             ] !&Global)
-            state.module.imported.add("std::total_refcount_operations")
+            state.module.imported.add(total_refcount_operations)
         }
 
-        let global = [ kind = ValueKind::GLOBAL, name = "std::total_refcount_operations", tpe = pointer(builtins::uint64_) ] !Value
+        let global = [ kind = ValueKind::GLOBAL, symbol = total_refcount_operations, tpe = pointer(builtins::uint64_) ] !Value
         let count = state.load(builtins::uint64_, global)
         let incr = state.add(builtins::uint64_, count, [ kind = ValueKind::INT, tpe = builtins::uint64_, i = 1 ] !Value)
         state.store(global, incr)
@@ -4043,13 +4069,13 @@ def increase_ref_count(value: Value, loc: &Value, ref state: State) {
 // Leaving this in because it might be useful
 def copy_reference(value: Value, loc: &Value, ref state: State) -> Value {
     assert is_ref(value.tpe)
-    import_cstd_function("memcpy", state)
-    import_cstd_function("malloc", state)
+    import_cstd_function(MEMCPY, state)
+    import_cstd_function(MALLOC, state)
 
     let size = [ kind = ValueKind::INT, tpe = builtins::int64_, i = value.tpe.tpe.resolve().size ] !Value
     let size_int64 = [ kind = ValueKind::INT, tpe = builtins::int64_, i = builtins::int64_.resolve().size ] !Value
 
-    let ref_count_i8 = state.call("malloc", pointer(builtins::int8_), [[ kind = ValueKind::INT, tpe = builtins::size_t_, i = ref_meta().resolve().size ] !Value])
+    let ref_count_i8 = state.call(MALLOC, pointer(builtins::int8_), [[ kind = ValueKind::INT, tpe = builtins::size_t_, i = ref_meta().resolve().size ] !Value])
     let ref_count = state.bitcast(pointer(ref_meta()), ref_count_i8)
     state.store(ref_count, [ kind = ValueKind::STRUCT, tpe = ref_meta(), values = [
         [kind = ValueKind::INT, tpe = builtins::int64_, i = 0 ] !Value,
@@ -4060,8 +4086,8 @@ def copy_reference(value: Value, loc: &Value, ref state: State) -> Value {
     let type_ptr = state.extract_value(pointer(builtins::type_t()), value, [2], loc)
     
     let value_ptr_i8 = state.bitcast(pointer(builtins::int8_), value_ptr, loc)
-    let copy_ptr_i8 = state.call("malloc", pointer(builtins::int8_), [size], loc)
-    state.call("memcpy", pointer(builtins::int8_), [copy_ptr_i8, value_ptr_i8, size], loc)
+    let copy_ptr_i8 = state.call(MALLOC, pointer(builtins::int8_), [size], loc)
+    state.call(MEMCPY, pointer(builtins::int8_), [copy_ptr_i8, value_ptr_i8, size], loc)
     let copy_ptr = state.bitcast(pointer(value.tpe.tpe), copy_ptr_i8, loc)
 
     var ret = [ kind = ValueKind::UNDEF, tpe = value.tpe ] !Value
@@ -4114,10 +4140,10 @@ def call_set_attribute(n: &parser::Node, l: &parser::Node, value_type: typecheck
 }
 
 def create_temporary(addr: Value, ret: Value, loc: &Value, ref state: State) {
-    var name = addr.name
+    var name = addr.symbol
     let is_global = state.scope.is_global
     if is_global {
-        name = state.module.module + ".__tmp." + state.global_counter
+        name = intern(state.module.module + ".__tmp." + state.global_counter)
         state.global_counter += 1
     }
 
@@ -4153,7 +4179,7 @@ def create_temporary(addr: Value, ret: Value, loc: &Value, ref state: State) {
         state.module.imported.add(global.name)
         consteval::const_module.result.add_global(global.name, global)
         
-        state.store([ kind = ValueKind::GLOBAL, tpe = pointer(ret.tpe), name = name ] !Value, ret, loc)
+        state.store([ kind = ValueKind::GLOBAL, tpe = pointer(ret.tpe), symbol = name ] !Value, ret, loc)
     } else {
         state.current_function.function_locals.add(name)
     }
@@ -4207,7 +4233,7 @@ def assign_post(n: &parser::Node, l: &parser::Node, value_type: typechecking::Ty
             insert_destructor(@addr, loc, state)
         } else if l.svalue and l.svalue.previous_underscore {
             let pu = l.svalue.previous_underscore
-            let addr = [ kind = ValueKind::LOCAL, name = pu.assembly_name(state), tpe = pointer(pu.get_type()) ] !Value
+            let addr = [ kind = ValueKind::LOCAL, symbol = pu.assembly_name(state), tpe = pointer(pu.get_type()) ] !Value
             insert_destructor(addr, loc, state)
         }
         
@@ -4226,6 +4252,8 @@ def assign_post(n: &parser::Node, l: &parser::Node, value_type: typechecking::Ty
     }
     return true
 }
+
+let UNDERSCORE = intern("_")
 
 export def walk_Assign(node: &parser::Node, ref state: State) -> Value {
     if not node { return NO_VALUE }
@@ -4268,10 +4296,10 @@ export def walk_Assign(node: &parser::Node, ref state: State) -> Value {
                 if j >= vector::length(left) { return NO_VALUE }
                 let l = left(j)
                 
-                if l.svalue and l.svalue.name == "_" {
+                if l.svalue and l.svalue.name == UNDERSCORE {
                     let alloca = make_insn_dbg(InsnKind::ALLOCA, loc)
                     alloca.value.alloca = [
-                        ret = [ kind = ValueKind::LOCAL, name = l.svalue.assembly_name(state), tpe = l.svalue.get_type() ] !Value
+                        ret = [ kind = ValueKind::LOCAL, symbol = l.svalue.assembly_name(state), tpe = l.svalue.get_type() ] !Value
                     ] !InsnAlloca
                     push_alloca(alloca, state)
                 }
@@ -4315,10 +4343,10 @@ export def walk_Assign(node: &parser::Node, ref state: State) -> Value {
                 errors::errorn(n, "Undef used outside of initializer")
             }
 
-            if l.svalue and l.svalue.name == "_" {
+            if l.svalue and l.svalue.name == UNDERSCORE {
                 let alloca = make_insn_dbg(InsnKind::ALLOCA, loc)
                 alloca.value.alloca = [
-                    ret = [ kind = ValueKind::LOCAL, name = l.svalue.assembly_name(state), tpe = l.svalue.get_type() ] !Value
+                    ret = [ kind = ValueKind::LOCAL, symbol = l.svalue.assembly_name(state), tpe = l.svalue.get_type() ] !Value
                 ] !InsnAlloca
                 push_alloca(alloca, state)
             }
@@ -4451,7 +4479,7 @@ type Member = struct {
 }
 
 // This list needs to be reversed to find the actual indices
-def resolve_member(vec: &Vector(Member), tpe: &typechecking::Type, name: Str) -> bool {
+def resolve_member(vec: &Vector(Member), tpe: &typechecking::Type, name: Symbol) -> bool {
     if not tpe { return false }
     if tpe.kind == typechecking::TypeKind::REFERENCE {
         tpe = tpe.tpe.resolve()
@@ -4593,6 +4621,10 @@ def type_t_to_reflection_type(res: Value, loc: &Value, ref state: State) -> Valu
     return state.load(builtins::reflection_type_t(), tmp, loc)
 }
 
+let TYPE  = intern("type")
+let SIZE  = intern("size")
+let VALUE = intern("value")
+
 def walk_MemberAccess(node: &parser::Node, ref state: State) -> Value {
     let loc = make_location(node, state)
     if not node.tpe { 
@@ -4618,7 +4650,7 @@ def walk_MemberAccess(node: &parser::Node, ref state: State) -> Value {
     // TODO This might double error
     let name = typechecking::last_ident_to_str(right)
 
-    if name == "type" {
+    if name == TYPE {
         var res = NO_VALUE
         if typechecking::is_ref_or_weak(tpe) {
             value = load_value(value, loc, state)
@@ -4634,11 +4666,11 @@ def walk_MemberAccess(node: &parser::Node, ref state: State) -> Value {
     }
 
     if tpe.kind == typechecking::TypeKind::STATIC_ARRAY {
-        if name == "size" {
+        if name == SIZE {
             let i = make_int_value(tpe.resolve().length !int)
             i.tpe = builtins::size_t_
             return i
-        } else if name == "value" {
+        } else if name == VALUE {
             let index = allocate_ref(Value, 2)
             index(0) = make_int_value(0)
             index(0).tpe = builtins::size_t_
@@ -4661,9 +4693,9 @@ def walk_MemberAccess(node: &parser::Node, ref state: State) -> Value {
         let index = allocate_ref(Value, 2)
         index(0) = make_int_value(0)
 
-        if name == "size" {
+        if name == SIZE {
             index(1) = make_int_value(0)
-        } else if name == "value" {
+        } else if name == VALUE {
             index(1) = make_int_value(1)
         } else {
             assert(false)
@@ -4847,7 +4879,7 @@ def compare(node: &parser::Node, left: Value, right: Value, ref state: State) ->
 
     if typechecking::equals(left.tpe, right.tpe) { 
         if typechecking::equals(left.tpe, builtins::string_) {
-            import_cstd_function("strcmp", state)
+            import_cstd_function(STRCMP, state)
 
             let args = allocate_ref(Value, 2)
             args(0) = charp_str(left, state)
@@ -4858,7 +4890,7 @@ def compare(node: &parser::Node, left: Value, right: Value, ref state: State) ->
             (@call).value.call = [
                 name = [
                     kind = ValueKind::GLOBAL,
-                    name = "strcmp"
+                    symbol = STRCMP
                 ] !Value,
                 ret = call_ret,
                 args = args
@@ -4907,7 +4939,7 @@ def compare(node: &parser::Node, left: Value, right: Value, ref state: State) ->
             let call_ret = make_local_value(builtins::bool_, null, state)
             let call = make_insn_dbg(InsnKind::CALL, loc)
             call.value.call = [
-                name = [ kind = ValueKind::GLOBAL, name = svalue.fdef.name ] !Value,
+                name = [ kind = ValueKind::GLOBAL, symbol = svalue.fdef.name ] !Value,
                 ret = call_ret,
                 args = args
             ] !InsnCall
@@ -5697,12 +5729,12 @@ def walk_Return(node: &parser::Node, ref state: State) {
     insert_destructors(scpe, loc, state)
     if current_function.has_yield {
         state.store(
-            [ kind = ValueKind::LOCAL, tpe = pointer(builtins::bool_), name = "__is_at_end" ] !Value,
+            [ kind = ValueKind::LOCAL, tpe = pointer(builtins::bool_), symbol = IS_AT_END ] !Value,
             [ kind = ValueKind::BOOL, tpe = builtins::bool_, i = 1 ] !Value
         )
 
         state.store(
-            [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), name = "__block" ] !Value,
+            [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), symbol = BLOCK ] !Value,
             [ kind = ValueKind::INT, tpe = builtins::int_, i = -1 ] !Value
         )
 
@@ -5787,7 +5819,7 @@ def walk_Yield(node: &parser::Node, ref state: State) {
     }
 
     state.store(
-        [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), name = "__block" ] !Value,
+        [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), symbol = BLOCK ] !Value,
         [ kind = ValueKind::INT, tpe = builtins::int_, i = current_function.yield_index ] !Value,
         loc
     )
@@ -6107,7 +6139,7 @@ def for_create_var(iddecl: &parser::Node, loc: &Value, ref state: State) -> Valu
         
         let ret = [
             kind = ValueKind::LOCAL,
-            name = value.assembly_name(state),
+            symbol = value.assembly_name(state),
             tpe = tpe
         ] !Value
 
@@ -6127,7 +6159,7 @@ def for_create_var(iddecl: &parser::Node, loc: &Value, ref state: State) -> Valu
 
         return [
             kind = ValueKind::LOCAL,
-            name = value.assembly_name(state),
+            symbol = value.assembly_name(state),
             tpe = typechecking::pointer(tpe)
         ] !Value
     } else {
@@ -6289,10 +6321,10 @@ export def walk_VarDecl(node: &parser::Node, ref state: State, set_constant: boo
 
             let value = v.svalue
             if not value { continue }
-            if value.name != "_" {
+            if value.name != UNDERSCORE {
                 let ret = [
                     kind = ValueKind::LOCAL,
-                    name = value.assembly_name(state),
+                    symbol = value.assembly_name(state),
                     tpe = tpe
                 ] !Value
 
@@ -6308,7 +6340,7 @@ export def walk_VarDecl(node: &parser::Node, ref state: State, set_constant: boo
                 push_alloca(insn, state)
 
                 ret.tpe = typechecking::pointer(tpe)
-                push_declare(v, ret, (@value).name, state)
+                push_declare(v, ret, value.name, state)
 
                 var is_undef = false
                 if i < vector::length(right) {
@@ -6351,7 +6383,7 @@ export def walk_VarDecl(node: &parser::Node, ref state: State, set_constant: boo
 }
 
 def walk_Lambda(node: &parser::Node, ref state: State) -> Value {
-    import_cstd_function("malloc", state)
+    import_cstd_function(MALLOC, state)
     let function = node.value.lambda.function
     if not function { return NO_VALUE }
 
@@ -6382,7 +6414,7 @@ def walk_Lambda(node: &parser::Node, ref state: State) -> Value {
 }
 
 def walk_Def(node: &parser::Node, ref state: State) {
-    import_cstd_function("malloc", state)
+    import_cstd_function(MALLOC, state)
     let function = node.value.def_.function
     if not function { return }
 
@@ -6397,7 +6429,7 @@ def walk_Def(node: &parser::Node, ref state: State) {
     
     let ret = [
         kind = ValueKind::LOCAL,
-        name = value.assembly_name(state),
+        symbol = value.assembly_name(state),
         tpe = value.tpe.resolve(state.scope)
     ] !Value
 
@@ -6427,8 +6459,8 @@ def walk_Def(node: &parser::Node, ref state: State) {
 def create_closure_context(function: &Function, ret: Value, loc: &Value, ref state: State, insert_temporary: bool = false) -> Value {
     let context_tpe = function.state.resolve()
 
-    let context_ptr_i8 = state.call("malloc", pointer(builtins::int8_), [[ kind = ValueKind::INT, tpe = builtins::size_t_, i = context_tpe.size ] !Value], loc)
-    let ref_count_i8 = state.call("malloc", pointer(builtins::int8_), [[ kind = ValueKind::INT, tpe = builtins::size_t_, i = ref_meta().resolve().size ] !Value], loc)
+    let context_ptr_i8 = state.call(MALLOC, pointer(builtins::int8_), [[ kind = ValueKind::INT, tpe = builtins::size_t_, i = context_tpe.size ] !Value], loc)
+    let ref_count_i8 = state.call(MALLOC, pointer(builtins::int8_), [[ kind = ValueKind::INT, tpe = builtins::size_t_, i = ref_meta().resolve().size ] !Value], loc)
     let ref_count = state.bitcast(pointer(ref_meta()), ref_count_i8, loc)
     state.store(ref_count, [ kind = ValueKind::STRUCT, tpe = ref_meta(), values = [
         [kind = ValueKind::INT, tpe = builtins::int64_, i = 1 ] !Value,
@@ -6444,7 +6476,7 @@ def create_closure_context(function: &Function, ret: Value, loc: &Value, ref sta
 
     let ftpe = function.fdef.to_type()
     let context_fun_ptr = state.gep(pointer(pointer(ftpe)), ret.tpe.tpe, ret, [make_int_value(0), make_int_value(0)], loc)
-    state.store(context_fun_ptr, [ kind = ValueKind::GLOBAL, tpe = pointer(ftpe), name = function.fdef.name ] !Value, loc)
+    state.store(context_fun_ptr, [ kind = ValueKind::GLOBAL, tpe = pointer(ftpe), symbol = function.fdef.name ] !Value, loc)
     let context_ref_ptr = state.gep(pointer(typechecking::reference(0)), ret.tpe.tpe, ret, [make_int_value(0), make_int_value(1)], loc)
     state.store(context_ref_ptr, closure, loc)
 
@@ -6465,13 +6497,14 @@ def create_closure_context_captures(function: &Function, loc: &Value, ref state:
     for var i in 0..function.captures.length {
         let capture = function.captures(i)
         let ctpe = capture.get_type()
+        let name_view = capture.name.to_view()
         var svalue = scope::get(state.scope, parser::make_identifier(capture.name))
         var value = NO_VALUE
-        if capture.name.starts_with("__ref.") and not svalue {
-            svalue = scope::get(state.scope, parser::make_identifier(capture.name.substring(6, capture.name.length).to_string()))
-            value = [ kind = ValueKind::LOCAL, tpe = ctpe, name = svalue.assembly_name(state) ] !Value
+        if name_view.starts_with("__ref.") and not svalue {
+            svalue = scope::get(state.scope, parser::make_identifier(name_view.substring(6, name_view.length).to_string()))
+            value = [ kind = ValueKind::LOCAL, tpe = ctpe, symbol = svalue.assembly_name(state) ] !Value
         } else {
-            let addr = [ kind = ValueKind::LOCAL, tpe = pointer(ctpe), name = svalue.assembly_name(state) ] !Value
+            let addr = [ kind = ValueKind::LOCAL, tpe = pointer(ctpe), symbol = svalue.assembly_name(state) ] !Value
             if is_ref_or_weak(addr.tpe.tpe) {
                 increase_ref_count(addr, loc, state)
                 value = state.load(ctpe, addr, loc)
@@ -6487,17 +6520,21 @@ def create_closure_context_captures(function: &Function, loc: &Value, ref state:
     return context
 }
 
+let DEFER = intern("defer")
+let DEFERS = intern("__defers")
+let ENV_VALUE = intern("__env.value")
+
 def walk_Defer(node: &parser::Node, ref state: State) {
     let current_function = state.current_function()
     let current_block = state.current_block
     if not current_function.locals { return }
 
-    let defer_name = current_function.name + ".defer." + state.global_counter
+    let defer_name = intern(current_function.name.to_view() + ".defer." + state.global_counter)
     state.global_counter += 1
 
     let parameter_t = vector::make(typechecking::NamedParameter)
     parameter_t.push([
-        name = "__env",
+        name = ENV,
         tpe = typechecking::pointer(0)
     ] !typechecking::NamedParameter)
 
@@ -6513,7 +6550,7 @@ def walk_Defer(node: &parser::Node, ref state: State) {
         let load = make_insn(InsnKind::LOAD)
         let value = make_local_value(tpe, null, state)
         load.value.load = [
-            loc = [ kind = ValueKind::LOCAL, tpe = typechecking::pointer(tpe), name = key ] !Value,
+            loc = [ kind = ValueKind::LOCAL, tpe = typechecking::pointer(tpe), symbol = key ] !Value,
             value = value
         ] !InsnLoad
         push_insn(load, state)
@@ -6534,9 +6571,9 @@ def walk_Defer(node: &parser::Node, ref state: State) {
     
     var alloca_ret: Value
     if current_function.is_global {
-        import_cstd_function("malloc", state)
+        import_cstd_function(MALLOC, state)
         let call_ret = state.call(
-            "malloc", 
+            MALLOC, 
             pointer(builtins::int8_),
             [[ kind = ValueKind::INT, tpe = builtins::int64_, i = current_function.defers.resolve().size ] !Value]
         )
@@ -6556,7 +6593,7 @@ def walk_Defer(node: &parser::Node, ref state: State) {
     load.value.load = [
         loc = [ kind = ValueKind::GLOBAL if current_function.is_global else ValueKind::LOCAL, 
             tpe = typechecking::pointer(typechecking::pointer(current_function.defers)), 
-            name = "__defers" 
+            symbol = DEFERS
         ] !Value,
         value = load_ret
     ] !InsnLoad
@@ -6581,7 +6618,7 @@ def walk_Defer(node: &parser::Node, ref state: State) {
     insert2.value.insert_value = [
         ret = insert2_ret,
         value = insert1_ret,
-        element = [ kind = ValueKind::GLOBAL, tpe = typechecking::pointer(tpe), name = defer_name ] !Value,
+        element = [ kind = ValueKind::GLOBAL, tpe = typechecking::pointer(tpe), symbol = defer_name ] !Value,
         index = index2
     ] !InsnInsertValue
     push_insn(insert2, state)
@@ -6610,7 +6647,7 @@ def walk_Defer(node: &parser::Node, ref state: State) {
         value = alloca_ret,
         loc = [ kind = ValueKind::GLOBAL if current_function.is_global else ValueKind::LOCAL, 
             tpe = typechecking::pointer(typechecking::pointer(current_function.defers)), 
-            name = "__defers" 
+            symbol = DEFERS
         ] !Value
     ] !InsnStore
     push_insn(store2, state)
@@ -6618,12 +6655,12 @@ def walk_Defer(node: &parser::Node, ref state: State) {
     let block = make_block()
     let function = [
         name = defer_name,
-        unmangled = "defer",
+        unmangled = DEFER,
         args = parameter_t,
         allocas = vector::make(type &Insn),
         block = block,
         module = state.module,
-        function_locals = set::make()
+        function_locals = set::make(Symbol)
     ] !&Function
 
     var scope: &Value = null
@@ -6645,9 +6682,9 @@ def walk_Defer(node: &parser::Node, ref state: State) {
 
         let gep = make_insn(InsnKind::GETELEMENTPTR)
         gep.value.gep = [
-            ret = [ kind = ValueKind::LOCAL, tpe = pointer(tpe), name = key ] !Value,
+            ret = [ kind = ValueKind::LOCAL, tpe = pointer(tpe), symbol = key ] !Value,
             tpe = current_function.env,
-            value = [ kind = ValueKind::LOCAL, tpe = typechecking::pointer(current_function.env), name = "__env.value" ] !Value,
+            value = [ kind = ValueKind::LOCAL, tpe = typechecking::pointer(current_function.env), symbol = ENV_VALUE ] !Value,
             index = index
         ] !InsnGetElementPtr
         push_insn(gep, state)
@@ -6687,7 +6724,7 @@ def walk_Assert(node: &parser::Node, ref state: State) {
         let env = state.load(builtins::test_environment_t(), [
             kind = ValueKind::LOCAL,
             tpe = pointer(builtins::test_environment_t()),
-            name = "__env"
+            symbol = ENV
         ] !Value)
         let handler_fun_type = builtins::test_environment_t().resolve().fields(2).tpe
         let assertion_handler = state.extract_value(handler_fun_type, env, [2])
@@ -6728,7 +6765,7 @@ def walk_Assert(node: &parser::Node, ref state: State) {
         return
     }
 
-    import_structures(scope::get(state.scope, parser::make_identifier("fprintf")).get_type(), state.module)
+    import_structures(scope::get(state.scope, parser::make_identifier(FPRINTF)).get_type(), state.module)
 
     let std_module = toolchain::find_module("std")
     if not std_module { return }
@@ -6742,8 +6779,8 @@ def walk_Assert(node: &parser::Node, ref state: State) {
 
     state.module.imported.add(stderr_fun.fdef.name)
     state.module.imported.add(print_stacktrace_fun.fdef.name)
-    import_cstd_function("fprintf", state)
-    import_cstd_function("abort", state)
+    import_cstd_function(FPRINTF, state)
+    import_cstd_function(ABORT, state)
 
     var br: &Insn
     var fmt: Str
@@ -6802,7 +6839,7 @@ def walk_Assert(node: &parser::Node, ref state: State) {
     mcall.value.call = [
         name = [
             kind = ValueKind::GLOBAL,
-            name = stderr_fun.fdef.name
+            symbol = stderr_fun.fdef.name
         ] !Value,
         ret = stderr,
         args = allocate_ref(Value, 0)
@@ -6816,7 +6853,7 @@ def walk_Assert(node: &parser::Node, ref state: State) {
 
     var function_name: Str = "main"
     if state.current_function() {
-        function_name = state.current_function().unmangled
+        function_name = to_owned(state.current_function().unmangled)
     }
 
     args(4) = charp(function_name, state)
@@ -6828,7 +6865,7 @@ def walk_Assert(node: &parser::Node, ref state: State) {
 
     let fprintf = make_insn_dbg(InsnKind::CALL, loc)
     fprintf.value.call = [
-        name = [ kind = ValueKind::GLOBAL, name = "fprintf" ] !Value,
+        name = [ kind = ValueKind::GLOBAL, symbol = FPRINTF ] !Value,
         ret = make_local_value(builtins::int_, null, state),
         args = args,
         proto = proto
@@ -6839,7 +6876,7 @@ def walk_Assert(node: &parser::Node, ref state: State) {
 
     let abort = make_insn_dbg(InsnKind::CALL, loc)
     abort.value.call = [
-        name = [ kind = ValueKind::GLOBAL, name = "abort" ] !Value,
+        name = [ kind = ValueKind::GLOBAL, symbol = ABORT ] !Value,
         ret = NO_VALUE,
         args = allocate_ref(Value, 0)
     ] !InsnCall
@@ -6913,10 +6950,10 @@ export def walk(node: &parser::Node, ref state: State) {
     state.scope = scpe
 }
 
-def di_basic_type(tpe: &typechecking::Type, name: Str, c: Str, ref state: State) -> &Value {
+def di_basic_type(tpe: &typechecking::Type, name: Symbol, c: Str, ref state: State) -> &Value {
     let debug_values = allocate_ref(DebugParam, 4)
     debug_values(0) = [
-        name = "name", value = [ kind = DebugValueKind::STRING, s = name ] !DebugValue
+        name = "name", value = [ kind = DebugValueKind::STRING, s = name.to_owned() ] !DebugValue
     ] !DebugParam
     debug_values(1) = [
         name = "size", value = [ kind = DebugValueKind::INT, i = tpe.size * 8 ] !DebugValue
@@ -6929,13 +6966,13 @@ def di_basic_type(tpe: &typechecking::Type, name: Str, c: Str, ref state: State)
     ] !DebugParam
     let di = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DIBasicType",
+        str = "DIBasicType",
         debug_values = debug_values
     ] !&Value
     return di
 }
 
-def di_composite_type(value: &Value, tpe: &typechecking::Type, name: Str, c: Str, ref state: State) -> &Value {
+def di_composite_type(value: &Value, tpe: &typechecking::Type, name: Symbol, c: Str, ref state: State) -> &Value {
     let elementsarr = allocate_ref(Value, tpe.fields.length())
     for var i in 0..tpe.fields.length() {
         let elem = tpe.fields(i)
@@ -6945,7 +6982,7 @@ def di_composite_type(value: &Value, tpe: &typechecking::Type, name: Str, c: Str
             name = "tag", value = [ kind = DebugValueKind::CONST, name = "DW_TAG_member" ] !DebugValue
         ] !DebugParam
         debug_values(1) = [
-            name = "name", value = [ kind = DebugValueKind::STRING, s = elem.name if elem.name else to_string(i) ] !DebugValue
+            name = "name", value = [ kind = DebugValueKind::STRING, s = elem.name.to_owned() if elem.name else to_string(i) ] !DebugValue
         ] !DebugParam
         debug_values(2) = [
             name = "scope", value = meta_to_debug_value(value)
@@ -6969,7 +7006,7 @@ def di_composite_type(value: &Value, tpe: &typechecking::Type, name: Str, c: Str
 
         let di = [
             kind = ValueKind::DEBUG_INFO,
-            name = "DIDerivedType",
+            str = "DIDerivedType",
             debug_values = debug_values
         ] !&Value
         elementsarr(i) = @push_meta(di, state)
@@ -7004,12 +7041,12 @@ def di_composite_type(value: &Value, tpe: &typechecking::Type, name: Str, c: Str
         name = "elements", value = meta_to_debug_value(elementsp)
     ] !DebugParam
     debug_values(5) = [
-        name = "name", value = [ kind = DebugValueKind::STRING, s = name ] !DebugValue
+        name = "name", value = [ kind = DebugValueKind::STRING, s = name.to_owned() ] !DebugValue
     ] !DebugParam
 
     let di = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DICompositeType",
+        str = "DICompositeType",
         debug_values = debug_values
     ] !&Value
     return di
@@ -7039,7 +7076,7 @@ def di_forward_declare(tpe: &typechecking::Type, name: Str, ref state: State) ->
 
     let di = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DICompositeType",
+        str = "DICompositeType",
         debug_values = debug_values
     ] !&Value
     return di
@@ -7080,7 +7117,7 @@ def di_subroutine_type(tpe: &typechecking::Type, ref state: State, function_loca
 
     let di = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DISubroutineType",
+        str = "DISubroutineType",
         debug_values = debug_values
     ] !&Value
 
@@ -7103,7 +7140,7 @@ def di_function_type(tpe: &typechecking::Type, ref state: State) -> &Value {
 
     let di = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DIDerivedType",
+        str = "DIDerivedType",
         debug_values = debug_values
     ] !&Value
     return di
@@ -7123,7 +7160,7 @@ def di_pointer_type(tpe: &typechecking::Type, ref state: State) -> &Value {
 
     let di = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DIDerivedType",
+        str = "DIDerivedType",
         debug_values = debug_values
     ] !&Value
     return di
@@ -7138,7 +7175,7 @@ def di_static_array_type(tpe: &typechecking::Type, ref state: State) -> &Value {
     ] !DebugParam
     let value = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DISubrange",
+        str = "DISubrange",
         debug_values = debug_values1
     ] !&Value
 
@@ -7166,28 +7203,34 @@ def di_static_array_type(tpe: &typechecking::Type, ref state: State) -> &Value {
 
     let di = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DICompositeType",
+        str = "DICompositeType",
         debug_values = debug_values
     ] !&Value
     return di
 }
 
+let REF_COUNT = intern("ref_count")
+let TPE = intern("tpe")
+let WEAK_REF = intern("<weak_ref>")
+let REF = intern("<ref>")
+let ARRAY = intern("<array>")
+
 def di_array_type(value: &Value, tpe: &typechecking::Type, ref state: State) -> &Value {
     // TODO This should probably be an array type instead (see documentation)
     let fields = vector::make(typechecking::StructMember)
-    fields.push([ name = "size", tpe = builtins::size_t_ ] !typechecking::StructMember)
-    fields.push([ name = "value", tpe = typechecking::pointer(tpe.tpe) ] !typechecking::StructMember)
-    return di_composite_type(value, typechecking::make_struct_type(fields), "<array>", "DW_TAG_structure_type", state)
+    fields.push([ name = SIZE, tpe = builtins::size_t_ ] !typechecking::StructMember)
+    fields.push([ name = VALUE, tpe = typechecking::pointer(tpe.tpe) ] !typechecking::StructMember)
+    return di_composite_type(value, typechecking::make_struct_type(fields), ARRAY, "DW_TAG_structure_type", state)
 }
 
 def di_ref_type(value: &Value, tpe: &typechecking::Type, is_weak: bool, ref state: State) -> &Value {
     let fields = vector::make(typechecking::StructMember)
-    fields.push([ name = "ref_count", tpe = typechecking::pointer(builtins::int64_) ] !typechecking::StructMember)
-    fields.push([ name = "value", tpe = typechecking::pointer(tpe.tpe) ] !typechecking::StructMember)
-    fields.push([ name = "tpe", tpe = typechecking::pointer(builtins::type_t()) ] !typechecking::StructMember)
+    fields.push([ name = REF_COUNT, tpe = typechecking::pointer(builtins::int64_) ] !typechecking::StructMember)
+    fields.push([ name = VALUE, tpe = typechecking::pointer(tpe.tpe) ] !typechecking::StructMember)
+    fields.push([ name = TPE, tpe = typechecking::pointer(builtins::type_t()) ] !typechecking::StructMember)
     let _ref = typechecking::make_struct_type(fields)
  
-    return di_composite_type(value, _ref, "<weak_ref>" if is_weak else "<ref>", "DW_TAG_structure_type", state)
+    return di_composite_type(value, _ref, WEAK_REF if is_weak else REF, "DW_TAG_structure_type", state)
 }
 
 export def di_type_name(tpe: &typechecking::Type) -> Str {
@@ -7211,15 +7254,20 @@ def di_type(tpe: &typechecking::Type, ref state: State) -> &Value {
     let name = di_type_name(tpe)
     return [ 
         kind = ValueKind::METADATA, 
-        name = name
+        str = name
     ] !&Value
 }
+
+let ANONYMOUS = intern("<anonymous>")
+let TYPE_ = intern("<type>")
+let UNION = intern("union")
+let TAGGED_UNION = intern("<tagged_union>")
 
 export def di_type_gen(tpe: &typechecking::Type, ref state: State) -> &Value {
     let anonymous = tpe.type_name == null
     var name = tpe.type_name
     if anonymous {
-        name = "<anonymous>"
+        name = ANONYMOUS
     }
 
     let ditpep = di_type(tpe, state)
@@ -7244,7 +7292,7 @@ export def di_type_gen(tpe: &typechecking::Type, ref state: State) -> &Value {
             // TODO Do this without creating a new type
             let fields = vector::make(typechecking::StructMember)
             for var i in 0..tpe.return_t.length() {
-                fields.push([ tpe = tpe.return_t(i), name = "_" + i ] !typechecking::StructMember)
+                fields.push([ tpe = tpe.return_t(i), name = intern("_" + i) ] !typechecking::StructMember)
             }
             @ditpe = @di_composite_type(ditpep, make_struct_type(fields), name, "DW_TAG_structure_type", state)
         case typechecking::TypeKind::UNION
@@ -7270,12 +7318,12 @@ export def di_type_gen(tpe: &typechecking::Type, ref state: State) -> &Value {
         //case typechecking::TypeKind::STUB
         //    @ditpe = @di_forward_declare(tpe, name, state)
         case typechecking::TypeKind::TYPE
-            @ditpe = @di_composite_type(ditpep, builtins::type_t(), "<type>", "DW_TAG_structure_type", state)
+            @ditpe = @di_composite_type(ditpep, builtins::type_t(), TYPE_, "DW_TAG_structure_type", state)
         case typechecking::TypeKind::TUNION
             let members = vector::make(typechecking::StructMember)
-            members.push([ tpe = pointer(builtins::type_t()), name = "tpe" ] !StructMember)
-            members.push([ tpe = tpe.tpe, name = "union" ] !StructMember)
-            @ditpe = @di_composite_type(ditpep, typechecking::make_struct_type(members), "<tagged_union>", "DW_TAG_structure_type", state)
+            members.push([ tpe = pointer(builtins::type_t()), name = TPE ] !StructMember)
+            members.push([ tpe = tpe.tpe, name = UNION ] !StructMember)
+            @ditpe = @di_composite_type(ditpep, typechecking::make_struct_type(members), TAGGED_UNION, "DW_TAG_structure_type", state)
         case
             error(tpe.kind, "\n") 
             assert(false)
@@ -7295,13 +7343,13 @@ def generate_defer_types_pre(ref state: State) {
     if not function.is_global {
         let alloca = make_insn(InsnKind::ALLOCA)
         alloca.value.alloca = [
-            ret = [ kind = ValueKind::LOCAL, tpe = typechecking::pointer(defers), name = "__defers" ] !Value
+            ret = [ kind = ValueKind::LOCAL, tpe = typechecking::pointer(defers), symbol = DEFERS ] !Value
         ] !InsnAlloca
         push_alloca(alloca, state)
     } else {
         let global = [
             private = true,
-            name = "__defers",
+            name = DEFERS,
             tpe = typechecking::pointer(defers)
         ] !&Global
         state.module.result.add_global(global.name, global)
@@ -7311,7 +7359,7 @@ def generate_defer_types_pre(ref state: State) {
     store.value.store = [
         value = [ kind = ValueKind::NULL, tpe = typechecking::pointer(defers) ] !Value,
         loc = [ kind = ValueKind::GLOBAL if function.is_global else ValueKind::LOCAL, 
-            tpe = typechecking::pointer(typechecking::pointer(defers)), name = "__defers" 
+            tpe = typechecking::pointer(typechecking::pointer(defers)), symbol = DEFERS
         ] !Value
     ] !InsnStore
     push_insn(store, state)
@@ -7321,7 +7369,7 @@ def generate_defer_types_post(ref state: State) {
     let function = state.current_function
     if not function.has_defer { return }
 
-    let env_name = function.name + ".env"
+    let env_name = intern(function.name.to_view() + ".env")
     let env_fields = vector::make(typechecking::StructMember)
 
     let keys = map::keys(function.locals)
@@ -7338,7 +7386,7 @@ def generate_defer_types_post(ref state: State) {
     typechecking::register_internal(function.env, env)
     state.module.result.structures(env_name) = env.id
 
-    let defers_name = function.name + ".defers"
+    let defers_name = intern(function.name.to_view() + ".defers")
     let defers_fields = vector::make(typechecking::StructMember)
 
     defers_fields.push([
@@ -7377,7 +7425,7 @@ def defer_unroll(node: &parser::Node, ref state: State) {
 
     let parameter_t = vector::make(typechecking::NamedParameter)
     parameter_t.push([
-        name = "__env",
+        name = ENV,
         tpe = typechecking::pointer(state.current_function.env)
     ] !typechecking::NamedParameter)
 
@@ -7396,7 +7444,7 @@ def defer_unroll(node: &parser::Node, ref state: State) {
         value = current_defer_ret,
         loc = [ kind = ValueKind::GLOBAL if state.current_function.is_global else ValueKind::LOCAL, 
             tpe = typechecking::pointer(typechecking::pointer(state.current_function.defers)), 
-            name = "__defers" 
+            symbol = DEFERS
         ] !Value 
     ] !InsnLoad
     push_insn(current_defer, state)
@@ -7497,15 +7545,15 @@ def defer_unroll(node: &parser::Node, ref state: State) {
         value = load_defer_ret,
         loc = [ kind = ValueKind::GLOBAL if state.current_function.is_global else ValueKind::LOCAL, 
             tpe = typechecking::pointer(typechecking::pointer(state.current_function.defers)),
-            name = "__defers"
+            symbol = DEFERS
         ] !Value
     ] !InsnStore
     push_insn(store_env, state)
 
     if state.current_function.is_global {
-        import_cstd_function("free", state)
+        import_cstd_function(FREE, state)
         let bitcast = state.bitcast(pointer(builtins::int8_), current_defer_ret)
-        state.call("free", 0, [bitcast])
+        state.call(FREE, 0, [bitcast])
     }
 
     push_insn(br_to_start, state)
@@ -7581,7 +7629,7 @@ export def predeclare_function(function: &Function, scpe: &scope::Scope, overwri
     let fdef = function.fdef
 
     function.forward_declare = true
-    function.function_locals = set::make()
+    function.function_locals = set::make(Symbol)
     if not function.allocas { 
         function.allocas = vector::make(type &Insn) 
     }
@@ -7599,7 +7647,7 @@ def create_debug_info(node: &parser::Node, function: &Function, tpe: &typechecki
 
     let debug_values = allocate_ref(DebugParam, 7)
     debug_values(0) = [
-        name = "name", value = [ kind = DebugValueKind::STRING, s = (@function).name ] !DebugValue
+        name = "name", value = [ kind = DebugValueKind::STRING, s = function.name.to_owned() ] !DebugValue
     ] !DebugParam
     debug_values(1) = [
         name = "scope", value = meta_to_debug_value(vector::peek(state.discope))
@@ -7622,7 +7670,7 @@ def create_debug_info(node: &parser::Node, function: &Function, tpe: &typechecki
 
     let disub = [
         kind = ValueKind::DEBUG_INFO,
-        name = "DISubprogram",
+        str = "DISubprogram",
         distinct = true,
         debug_values = debug_values
     ] !&Value
@@ -7634,10 +7682,10 @@ def create_debug_info(node: &parser::Node, function: &Function, tpe: &typechecki
 }
 
 def create_free_context(function: &Function, ref state: State) {
-    import_cstd_function("free", state)
+    import_cstd_function(FREE, state)
 
     let context = function.context
-    let context_ptr_i8 = [ kind = ValueKind::LOCAL, name = "__context.value", tpe = pointer(0) ] !Value
+    let context_ptr_i8 = [ kind = ValueKind::LOCAL, symbol = CONTEXT_VALUE, tpe = pointer(0) ] !Value
     let context_ptr = state.bitcast(pointer(context), context_ptr_i8)
 
     let index_ptr = state.gep(pointer(builtins::int_), context, context_ptr, [make_int_value(0), make_int_value(0)])
@@ -7685,9 +7733,9 @@ def create_generator(
     context: typechecking::TypeId, 
     ref state: State
 ) {
-    import_cstd_function("calloc", state)
+    import_cstd_function(CALLOC, state)
 
-    let context_ptr_i8 = state.call("calloc", typechecking::pointer(builtins::int8_), [
+    let context_ptr_i8 = state.call(CALLOC, typechecking::pointer(builtins::int8_), [
         [ kind = ValueKind::INT, tpe = builtins::size_t_, i = 1 ] !Value,
         [ kind = ValueKind::INT, tpe = builtins::size_t_, i = context.resolve().size ] !Value
     ])
@@ -7697,14 +7745,14 @@ def create_generator(
     for var i in 0..parameter_t.length {
         let par = parameter_t(i)
         let local_ptr = state.gep(pointer(par.tpe.tpe), context, context_ptr, [make_int_value(0), make_int_value(i + 1)])
-        state.store(local_ptr, [ kind = ValueKind::LOCAL, name = par.name + ".value", tpe = par.tpe.tpe ] !Value)
+        state.store(local_ptr, [ kind = ValueKind::LOCAL, symbol = intern(par.name.to_view() + ".value"), tpe = par.tpe.tpe ] !Value)
         
         if typechecking::is_ref_or_weak(par.tpe.tpe) {
             increase_ref_count(local_ptr, null, state)
         }
     }
 
-    let gen_ptr_i8 = state.call("calloc", typechecking::pointer(builtins::int8_), [
+    let gen_ptr_i8 = state.call(CALLOC, typechecking::pointer(builtins::int8_), [
         [ kind = ValueKind::INT, tpe = builtins::size_t_, i = 1 ] !Value,
         [ kind = ValueKind::INT, tpe = builtins::size_t_, i = generator.resolve().size ] !Value
     ])
@@ -7713,14 +7761,14 @@ def create_generator(
     let fields = generator.resolve().fields
     if not fields { return }
     let gen_context_ptr = state.gep(pointer(fields(0).tpe), generator, gen_ptr, [make_int_value(0), make_int_value(0)])
-    state.store(gen_context_ptr, [ kind = ValueKind::GLOBAL, name = impl.name, tpe = pointer(impl.to_type()) ] !Value)
+    state.store(gen_context_ptr, [ kind = ValueKind::GLOBAL, symbol = impl.name, tpe = pointer(impl.to_type()) ] !Value)
     let free_context_ptr = state.gep(pointer(fields(2).tpe), generator, gen_ptr, [make_int_value(0), make_int_value(2)])
-    state.store(free_context_ptr, [ kind = ValueKind::GLOBAL, name = free_context.name, tpe = pointer(free_context.to_type()) ] !Value)
+    state.store(free_context_ptr, [ kind = ValueKind::GLOBAL, symbol = free_context.name, tpe = pointer(free_context.to_type()) ] !Value)
 
     let context_ptr_i8_ptr = state.gep(pointer(fields(1).tpe), generator, gen_ptr, [make_int_value(0), make_int_value(1)])
     state.store(context_ptr_i8_ptr, context_ptr_i8)
     
-    let ref_count_i8 = state.call("malloc", pointer(builtins::int8_), [[ kind = ValueKind::INT, tpe = builtins::size_t_, i = ref_meta().resolve().size ] !Value])
+    let ref_count_i8 = state.call(MALLOC, pointer(builtins::int8_), [[ kind = ValueKind::INT, tpe = builtins::size_t_, i = ref_meta().resolve().size ] !Value])
     let ref_count = state.bitcast(pointer(ref_meta()), ref_count_i8)
     state.store(ref_count, [ kind = ValueKind::STRUCT, tpe = ref_meta(), values = [
         [kind = ValueKind::INT, tpe = builtins::int64_, i = 1 ] !Value,
@@ -7770,7 +7818,7 @@ def inline_call(node: &parser::Node, function: &Function, tpe: typechecking::Typ
     state.return_br = make_insn(InsnKind::BR_UNC)
 
     // Set up arguments
-    function.locals = map::make(Str, typechecking::TypeId)
+    function.locals = map::make(Symbol, typechecking::TypeId)
     if node.value.def_.params {
         var j = 0
         for var i in 0..vector::length(node.value.def_.params) {
@@ -7781,7 +7829,7 @@ def inline_call(node: &parser::Node, function: &Function, tpe: typechecking::Typ
             state.add_local(function, svalue, rtpe)
             let loc = make_location(param, state)
 
-            let addr = [ kind = ValueKind::LOCAL, name = svalue.assembly_name(state), tpe = rtpe ] !Value
+            let addr = [ kind = ValueKind::LOCAL, symbol = svalue.assembly_name(state), tpe = rtpe ] !Value
             let alloca = make_insn(InsnKind::ALLOCA)
             alloca.value.alloca = [
                 ret = addr
@@ -7832,6 +7880,14 @@ def inline_call(node: &parser::Node, function: &Function, tpe: typechecking::Typ
     return res
 }
 
+let GENERATOR = intern("__generator")
+let CONTEXT = intern("__context")
+let CONTEXT_VALUE = intern("__context.value")
+let STATE_VALUE = intern("__state.value")
+let IS_AT_END = intern("__is_at_end")
+let BLOCK = intern("__block")
+let LOC = intern("__loc")
+
 // block and body may be null
 export def create_function(
     node: &parser::Node, 
@@ -7856,7 +7912,7 @@ export def create_function(
         return function 
     }
 
-    function.constants = map::make(Str, type &Global)
+    function.constants = map::make(Symbol, type &Global)
     function.name = fdef.name
     function.unmangled = fdef.unmangled
 
@@ -7866,12 +7922,12 @@ export def create_function(
         block = make_block()
     }
 
-    debug::trace("Compiling function " + function.name)
+    debug::trace("Compiling function " + function.name.to_owned())
     //print(function !*, "\n")
     const_module.result.add_function(function.name, function)
 
     function.allocas = vector::make(type &Insn)
-    function.function_locals = set::make()
+    function.function_locals = set::make(Symbol)
     let current_fun = errors::current_function
     let current_signature = errors::current_signature
     let previous_inline_offset = state.inline_offset
@@ -7879,7 +7935,7 @@ export def create_function(
     let previous_inline_start_block = state.inline_start_block
     state.inline_start_block = block
 
-    function.locals = map::make(Str, typechecking::TypeId)
+    function.locals = map::make(Symbol, typechecking::TypeId)
     if params {
         for var i in 0..vector::length(params) {
             let param = params(i).value.param.name
@@ -7895,12 +7951,12 @@ export def create_function(
         let original_ret = function.ret
         var generator: typechecking::TypeId
 
-        function.all_locals = map::make(typechecking::TypeId)
+        function.all_locals = map::make(Symbol, typechecking::TypeId)
         if function.has_yield {
             // Set up snapshots
-            function.current_snapshot = vector::make(type &SMap(int))
-            function.current_snapshot.push(map::make(int))
-            function.snapshots = vector::make(type &SMap(int))
+            function.current_snapshot = vector::make(type &Map(Symbol, int))
+            function.current_snapshot.push(map::make(Symbol, int))
+            function.snapshots = vector::make(type &Map(Symbol, int))
         }
         //function.used_type_meta = set::make(typechecking::TypeId)
 
@@ -7956,11 +8012,11 @@ export def create_function(
             generator = generator_type.tpe
             import_structure(generator, state.module)
 
-            let generator_ptr = [ kind = ValueKind::LOCAL, name = "__generator", tpe = pointer(generator_type.tpe) ] !Value
+            let generator_ptr = [ kind = ValueKind::LOCAL, symbol = GENERATOR, tpe = pointer(generator_type.tpe) ] !Value
             let deref = make_insn(InsnKind::EXTRACTVALUE)
             deref.value.extract_value = [
                 ret = generator_ptr,
-                value = [ kind = ValueKind::LOCAL, name = "__context.value", tpe = generator_type ] !Value,
+                value = [ kind = ValueKind::LOCAL, symbol = CONTEXT_VALUE, tpe = generator_type ] !Value,
                 index = [1]
             ] !InsnExtractValue
             function.allocas.push(deref)
@@ -7975,7 +8031,7 @@ export def create_function(
 
             let ev = make_insn(InsnKind::EXTRACTVALUE)
             ev.value.extract_value = [
-                ret = [ kind = ValueKind::LOCAL, name = "__context", tpe = pointer(function.context) ] !Value,
+                ret = [ kind = ValueKind::LOCAL, symbol = CONTEXT, tpe = pointer(function.context) ] !Value,
                 value = generator,
                 index = [1]
             ] !InsnExtractValue
@@ -7989,7 +8045,7 @@ export def create_function(
             let context_ptr_i8 = state.extract_value(pointer(0), [
                 kind = ValueKind::LOCAL,
                 tpe = typechecking::reference(0),
-                name = "__state.value"
+                symbol = STATE_VALUE 
             ] !Value, [1])
             let context_ptr = state.bitcast(pointer(function.state), context_ptr_i8)
             let context = state.load(function.state, context_ptr)
@@ -8001,7 +8057,7 @@ export def create_function(
                 let capture = function.captures(i)
                 let ret = [
                     kind = ValueKind::LOCAL,
-                    name = capture.assembly_name(state),
+                    symbol = capture.assembly_name(state),
                     tpe = capture.tpe.resolve(scpe)
                 ] !Value
 
@@ -8034,7 +8090,7 @@ export def create_function(
             let svalue = scope::get(scpe, parser::make_identifier(old_name))
             if not svalue { continue }
             let name = svalue.assembly_name(state)
-            let new_name = old_name + ".value"
+            let new_name = intern(old_name.to_view() + ".value")
             // Insert alloca and store instructions
 
             if state.current_function {
@@ -8043,7 +8099,7 @@ export def create_function(
 
             let ret = [
                 kind = ValueKind::LOCAL,
-                name = name,
+                symbol = name,
                 tpe = value
             ] !Value
 
@@ -8063,12 +8119,12 @@ export def create_function(
                 (@store).value.store = [
                     value = [
                         kind = ValueKind::LOCAL,
-                        name = new_name,
+                        symbol = new_name,
                         tpe = value
                     ] !Value,
                     loc = [
                         kind = ValueKind::LOCAL,
-                        name = name,
+                        symbol = name,
                         tpe = typechecking::pointer(value)
                     ] !Value
                 ] !InsnStore
@@ -8082,7 +8138,7 @@ export def create_function(
         }
 
         if function.test {
-            let env_addr = [ kind = ValueKind::LOCAL, tpe = builtins::test_environment_t(), name = "__env" ] !Value
+            let env_addr = [ kind = ValueKind::LOCAL, tpe = builtins::test_environment_t(), symbol = ENV ] !Value
             let env_alloca = make_insn(InsnKind::ALLOCA)
             env_alloca.value.alloca.ret = env_addr
             push_alloca(env_alloca, state)
@@ -8091,7 +8147,7 @@ export def create_function(
             let env_val_ptr = state.load(pointer(builtins::test_environment_t()), [
                 kind = ValueKind::LOCAL,
                 tpe = pointer(pointer(builtins::test_environment_t())),
-                name = scope::get(scpe, parser::make_identifier("env")).assembly_name(state)
+                symbol = scope::get(scpe, parser::make_identifier("env")).assembly_name(state)
             ] !Value)
             let env_val = state.load(builtins::test_environment_t(), env_val_ptr)
             state.store(env_addr, env_val)
@@ -8106,9 +8162,9 @@ export def create_function(
             // Get is_at_end pointer
             let is_at_end_gep = make_insn(InsnKind::GETELEMENTPTR)
             is_at_end_gep.value.gep = [
-                ret = [ kind = ValueKind::LOCAL, tpe = pointer(builtins::bool_), name = "__is_at_end" ] !Value,
+                ret = [ kind = ValueKind::LOCAL, tpe = pointer(builtins::bool_), symbol = IS_AT_END ] !Value,
                 tpe = generator_type.tpe,
-                value = [ kind = ValueKind::LOCAL, tpe = pointer(generator_type.tpe), name = "__generator" ] !Value,
+                value = [ kind = ValueKind::LOCAL, tpe = pointer(generator_type.tpe), symbol = GENERATOR ] !Value,
                 index = [make_int_value(0), make_int_value(3)]
             ] !InsnGetElementPtr
             push_insn(is_at_end_gep, state)
@@ -8116,13 +8172,13 @@ export def create_function(
             // Create switch
             let gep = make_insn(InsnKind::GETELEMENTPTR)
             gep.value.gep = [
-                ret = [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), name = "__block" ] !Value,
+                ret = [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), symbol = BLOCK ] !Value,
                 tpe = function.context,
-                value = [ kind = ValueKind::LOCAL, tpe = pointer(function.context), name = "__context"] !Value,
+                value = [ kind = ValueKind::LOCAL, tpe = pointer(function.context), symbol = CONTEXT ] !Value,
                 index = [make_int_value(0), make_int_value(0)]
             ] !InsnGetElementPtr
             push_insn(gep, state)
-            let value = state.load(builtins::int_, [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), name = "__block" ] !Value)
+            let value = state.load(builtins::int_, [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), symbol = BLOCK ] !Value)
             
             let switch_values = vector::make(SwitchValue)
             let insn_switch = make_insn(InsnKind::SWITCH)
@@ -8153,7 +8209,7 @@ export def create_function(
         }
         if function.has_yield {
             state.store(
-                [ kind = ValueKind::LOCAL, tpe = pointer(builtins::bool_), name = "__is_at_end" ] !Value,
+                [ kind = ValueKind::LOCAL, tpe = pointer(builtins::bool_), symbol = IS_AT_END ] !Value,
                 [ kind = ValueKind::BOOL, tpe = builtins::bool_, i = 1 ] !Value
             )
         }
@@ -8189,16 +8245,16 @@ export def create_function(
             // Implementation
             // TODO We don't want to do this twice, create a function that can convert
             let parameter_t = vector::make(typechecking::NamedParameter)
-            parameter_t.push([ name = "__context", tpe = generator_type ] !typechecking::NamedParameter)
+            parameter_t.push([ name = CONTEXT, tpe = generator_type ] !typechecking::NamedParameter)
             let return_t = vector::make(&typechecking::TypeRef)
             return_t.push(typechecking::make_type_ref(function.optional.tpe))
 
-            let impl_def = typechecking::function_def(function.fdef.name + ".impl",
+            let impl_def = typechecking::function_def(intern(function.fdef.name.to_view() + ".impl"),
                 typechecking::wrap_ref(parameter_t), return_t, state.module, context = state.module
             )
 
             state.store(
-                [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), name = "__block" ] !Value,
+                [ kind = ValueKind::LOCAL, tpe = pointer(builtins::int_), symbol = BLOCK ] !Value,
                 [ kind = ValueKind::INT, tpe = builtins::int_, i = -1 ] !Value
             )
             state.ret([ kind = ValueKind::ZEROINITIALIZER, tpe = function.optional.tpe ] !Value)
@@ -8220,13 +8276,13 @@ export def create_function(
             // Make context type
             let keys = function.all_locals.keys()
             let fields = vector::make(typechecking::StructMember)
-            fields.push([ name = "__loc", tpe = builtins::int_ ] !typechecking::StructMember)
+            fields.push([ name = LOC, tpe = builtins::int_ ] !typechecking::StructMember)
             for var i in 0..keys.size {
                 let tpe = function.all_locals(keys(i))
-                fields.push([ name = to_string(i), tpe = tpe ] !typechecking::StructMember)
+                fields.push([ name = to_string(i).intern(), tpe = tpe ] !typechecking::StructMember)
             }
 
-            let context_name = function.fdef.name + ".context"
+            let context_name = intern(function.fdef.name.to_view() + ".context")
             let context = make_struct_type(fields)
             context.id = function.context
             context.type_name = context_name
@@ -8239,11 +8295,11 @@ export def create_function(
             state.current_block = new_block
             
             let free_context_parameters = vector::make(typechecking::NamedParameter)
-            free_context_parameters.push([ name = "__context", tpe = pointer(0) ] !typechecking::NamedParameter)
+            free_context_parameters.push([ name = CONTEXT, tpe = pointer(0) ] !typechecking::NamedParameter)
             
             let parameter_t2 = vector::make(typechecking::NamedParameter)
-            parameter_t2.push([ name = "__context", tpe = typechecking::pointer(0) ] !typechecking::NamedParameter)
-            let free_context_def = typechecking::function_def(function.name + ".free_context." + state.context_ptr,
+            parameter_t2.push([ name = CONTEXT, tpe = typechecking::pointer(0) ] !typechecking::NamedParameter)
+            let free_context_def = typechecking::function_def(intern(function.name.to_view() + ".free_context." + state.context_ptr),
                 typechecking::wrap_ref(free_context_parameters), vector::make(type &typechecking::TypeRef), state.module, context = function.module
             )
             state.context_ptr += 1
@@ -8322,6 +8378,10 @@ def make_string(str: Str, ref state: State) -> Value {
     return ret
 }
 
+let ENUM = intern("enum")
+let TO_STRING = intern("to_string")
+let ENUM_VALUE = intern("enum.value")
+
 // TODO This is not going to work for nested type decls (we don't reset the state)
 export def walk_TypeDecl(node: &parser::Node, ref state: State) {
     if node.parent and node.parent.kind == parser::NodeKind::PROGRAM {
@@ -8353,7 +8413,7 @@ export def walk_TypeDecl(node: &parser::Node, ref state: State) {
         } else if typechecking::is_enum(tpe) {
             let parameter_t = vector::make(typechecking::NamedParameter)
             parameter_t.push( [
-                name = "enum",
+                name = ENUM,
                 tpe = tpe
             ] !typechecking::NamedParameter)
 
@@ -8362,11 +8422,11 @@ export def walk_TypeDecl(node: &parser::Node, ref state: State) {
 
             let function = [
                 name = type_name,
-                unmangled = "to_string",
+                unmangled = TO_STRING,
                 args = parameter_t,
                 ret = builtins::string_,
                 module = state.module,
-                function_locals = set::make()
+                function_locals = set::make(Symbol)
             ] !&Function
 
             let block = make_block()
@@ -8379,7 +8439,7 @@ export def walk_TypeDecl(node: &parser::Node, ref state: State) {
             (@swtch).value.switch_ = [
                 value = [ 
                     kind = ValueKind::LOCAL, 
-                    name = "enum.value",
+                    symbol = ENUM_VALUE,
                     tpe = tpe.tpe
                 ] !Value,
                 switch_values = switch_values
@@ -8411,7 +8471,7 @@ export def walk_TypeDecl(node: &parser::Node, ref state: State) {
                 ] !SwitchValue
                 switch_values.push(sv)
             
-                let ret = make_string(name, state)
+                let ret = make_string(name.to_owned(), state)
                 let retinsn = make_insn(InsnKind::RET)
                 (@retinsn).value.ret.value = ret
                 push_insn(retinsn, state)
@@ -8534,6 +8594,9 @@ def walk_top_VarDecl(node: &parser::Node, body: &Vector(&parser::Node), ref stat
     }
 }
 
+let _MAIN_ = intern("__main__")
+let ARGS_VALUE = intern("args.value")
+
 def insert_module_main(module: &toolchain::Module, name: &parser::Node, scpe: &scope::Scope, ref state: State) {
     if not module { return }
     if toolchain::is_in_repl and module.module == "reflection" { return}
@@ -8559,12 +8622,12 @@ def insert_module_main(module: &toolchain::Module, name: &parser::Node, scpe: &s
     let previous_block = state.current_block
     state.current_block = state.module.code
 
-    let main_value = module.scope.fields.get_or_default("__main__", null) // TODO This is a bit ugly, use scope::get instead
+    let main_value = module.scope.fields.get_or_default(_MAIN_, null) // TODO This is a bit ugly, use scope::get instead
     if not main_value { return }
 
     state.call(main_value.fdef.name, 0, [[
         kind = ValueKind::LOCAL, 
-        name = "args.value", 
+        symbol = ARGS_VALUE, 
         tpe = typechecking::array(builtins::string_)
     ] !Value] ![Value])
 
@@ -8616,8 +8679,11 @@ export def create_dyn_casts(ref state: State) {
     }
 }
 
+let SRC_VALUE = intern("src.value")
+let DST_VALUE = intern("dst.value")
+
 def create_dyn_cast_function(function: &Function, cast: toolchain::Cast, ref state: State) {
-    debug::trace("Generating dyn cast function for ", function.fdef.name)
+    debug::trace("Generating dyn cast function for ", function.fdef.name.to_owned())
     
     // Setup function
     function.block = make_block()
@@ -8632,8 +8698,8 @@ def create_dyn_cast_function(function: &Function, cast: toolchain::Cast, ref sta
         dst_arg = pointer(dst_arg)
     }
 
-    let src_value = [ kind = ValueKind::LOCAL, tpe = cast.src, name = "src.value"] !Value
-    let dst_value = [ kind = ValueKind::LOCAL, tpe = dst_arg, name = "dst.value" ] !Value
+    let src_value = [ kind = ValueKind::LOCAL, tpe = cast.src, symbol = SRC_VALUE ] !Value
+    let dst_value = [ kind = ValueKind::LOCAL, tpe = dst_arg, symbol = DST_VALUE ] !Value
 
     // Extract type
     let ref_tpe = state.extract_value(
@@ -8688,8 +8754,8 @@ def create_dyn_cast_function(function: &Function, cast: toolchain::Cast, ref sta
     swtch.value.switch_.otherwise = end_label
 
     // TODO Abort with message!
-    import_cstd_function("abort", state)
-    state.call("abort", 0, [] ![Value])
+    import_cstd_function(ABORT, state)
+    state.call(ABORT, 0, [] ![Value])
 
     state.module.imported.add(function.name)
     push_insn(make_insn(InsnKind::UNREACHABLE), state)
@@ -8719,6 +8785,9 @@ def create_constructors {
     }
 }
 
+let __copy_value = intern("__copy.value")
+let __this_value = intern("__this.value")
+
 export def create_constructor(fdef: typechecking::FunctionDef) {
     let state = toolchain::types_state
     //if typechecking::is_polymorph(tpe) { return }
@@ -8741,8 +8810,8 @@ export def create_constructor(fdef: typechecking::FunctionDef) {
     state.current_block = block
 
     let first_arg = ftpe.parameter_t(0).tpe
-    let copy = [ kind = ValueKind::LOCAL, tpe = first_arg, name = "__copy.value" ] !Value
-    let this = [ kind = ValueKind::LOCAL, tpe = first_arg, name = "__this.value" ] !Value
+    let copy = [ kind = ValueKind::LOCAL, tpe = first_arg, symbol = __copy_value ] !Value
+    let this = [ kind = ValueKind::LOCAL, tpe = first_arg, symbol = __this_value ] !Value
     state.store(copy, state.load(this.tpe.tpe, this))
     create_constructor(copy, this, state)
 
@@ -8873,7 +8942,7 @@ export let destructors = set::make(typechecking::FunctionDef)
 def create_destructors {
     // Need to import the free function because the types module doesn't import cstd
     let state = toolchain::types_state
-    import_cstd_function("free", state)
+    import_cstd_function(FREE, state)
 
     // TODO This looping is very inefficient
     var done = set::make(typechecking::FunctionDef)
@@ -8891,6 +8960,8 @@ def create_destructors {
         if new_destructors == 0 { break }
     }
 }
+
+let __ptr_value = intern("__ptr.value")
 
 export def create_destructor(fdef: typechecking::FunctionDef) {
     let state = toolchain::types_state
@@ -8913,7 +8984,7 @@ export def create_destructor(fdef: typechecking::FunctionDef) {
     state.current_block = block
 
     let first_arg = (ftpe.parameter_t(0)).tpe
-    create_destructor(first_arg, [ kind = ValueKind::LOCAL, tpe = first_arg, name = "__ptr.value" ] !Value, state)
+    create_destructor(first_arg, [ kind = ValueKind::LOCAL, tpe = first_arg, symbol = __ptr_value ] !Value, state)
 
     state.ret(NO_VALUE)
     vector::insert(block.insn, 0, state.current_function.allocas)
@@ -9242,7 +9313,7 @@ def create_destructor(tpe: &typechecking::Type, value: Value, ref state: State) 
 
     let ref_tpe = tpe.tpe.tpe.resolve()
     if typechecking::is_ref(tpe.tpe) and ref_tpe and not is_interface(ref_tpe) {
-        if builtins::builtins.fields.contains("DEBUG_REF_CYCLES") and not consteval::is_static {
+        if builtins::builtins.fields.contains(debug_ref_cycles) and not consteval::is_static {
             let fdef = toolchain::find_module("std").scope.get(parser::make_identifier("remove_root")).fdef
             predeclare_function(fdef, state.module)
             state.module.imported.add(fdef.name)
@@ -9278,11 +9349,11 @@ def create_destructor(tpe: &typechecking::Type, value: Value, ref state: State) 
             let array = state.load(ref_tpe.id, value)
             let array_ptr = state.extract_value(pointer(ref_tpe.tpe), array, [1])
             let array_ptr_i8 = state.bitcast(pointer(builtins::int8_), array_ptr)
-            state.call("free", 0, [array_ptr_i8])
+            state.call(FREE, 0, [array_ptr_i8])
         }
 
         let obj_i8_ptr = state.bitcast(pointer(builtins::int8_), value)
-        state.call("free", 0, [obj_i8_ptr])
+        state.call(FREE, 0, [obj_i8_ptr])
 
         let to_end = make_insn(InsnKind::BR_UNC)
         push_insn(to_end, state)
@@ -9343,7 +9414,7 @@ def do_create_type(tpe: &typechecking::Type, svalue: &scope::Value, module: &too
         // Add destructor reference
         let dtor = typechecking::get_builtin_destructor(tpe)
         let fdef = dtor.fdef.to_type()
-        value.values(1) = [ kind = ValueKind::GLOBAL, tpe = pointer(fdef), name = dtor.fdef.name] !Value
+        value.values(1) = [ kind = ValueKind::GLOBAL, tpe = pointer(fdef), symbol = dtor.fdef.name] !Value
         //print("\tHas destructor: ", dtor.fdef.name, "\n")
     }
 
@@ -9352,7 +9423,7 @@ def do_create_type(tpe: &typechecking::Type, svalue: &scope::Value, module: &too
         // Add constructor reference
         let ctor = typechecking::get_constructor(tpe)
         let fdef = ctor.fdef.to_type()
-        value.values(2) = [ kind = ValueKind::GLOBAL, tpe = pointer(fdef), name = ctor.fdef.name ] !Value
+        value.values(2) = [ kind = ValueKind::GLOBAL, tpe = pointer(fdef), symbol = ctor.fdef.name ] !Value
         //print("\tHas copy constructor: ", ctor.fdef.name, "\n")
     }
 
@@ -9513,7 +9584,7 @@ export def create_type(tpe: &typechecking::Type, module: &toolchain::Module, res
     let value = [
         kind = ValueKind::GLOBAL,
         tpe = typechecking::pointer(builtins::type_t()), 
-        name = assembly_name
+        symbol = assembly_name
     ] !&Value
 
     // value.value_tpe = tpe
@@ -9548,7 +9619,7 @@ def change_value_to_type(tpe: &typechecking::Type, loc: &Value, ref state: State
     return type_t_to_reflection_type(ctpe, loc, state)
 }
 
-def make_global_data(name: Str, value: &ByteStream, ref state: State, binary: bool = false) {
+def make_global_data(name: Symbol, value: &ByteStream, ref state: State, binary: bool = false) {
     let tpe = typechecking::static_array(builtins::char_, value.data().size)
 
     let s = value.data() !&[byte] !&[char]
@@ -9563,7 +9634,7 @@ def make_global_data(name: Str, value: &ByteStream, ref state: State, binary: bo
     state.module.imported.add(name)
 }
 
-def make_global_data(name: Str, value: size_t, ref state: State) {
+def make_global_data(name: Symbol, value: size_t, ref state: State) {
     let global = [
         name = name,
         tpe = builtins::size_t_,
@@ -9574,6 +9645,11 @@ def make_global_data(name: Str, value: size_t, ref state: State) {
     state.module.result.add_global(name, global)
     state.module.imported.add(name)
 }
+
+let REFLECTION_DATA = intern("__reflection_data")
+let REFLECTION_DATA_SIZE = intern("__reflection_data_size")
+let REFLECTION_STRINGS = intern("__reflection_strings")
+let REFLECTION_NUM_TYPES = intern("__reflection_num_types")
 
 // This gets called once
 export def generate_reflection_data {
@@ -9596,10 +9672,10 @@ export def generate_reflection_data {
     data.write(0 !uint8) 
     strings.strings.write(0 !uint8)
 
-    make_global_data("__reflection_data", data, toolchain::types_state, binary = true)
-    make_global_data("__reflection_data_size", data.data().size, toolchain::types_state)
-    make_global_data("__reflection_strings", strings.strings, toolchain::types_state, binary = true)
-    make_global_data("__reflection_num_types", count, toolchain::types_state)
+    make_global_data(REFLECTION_DATA, data, toolchain::types_state, binary = true)
+    make_global_data(REFLECTION_DATA_SIZE, data.data().size, toolchain::types_state)
+    make_global_data(REFLECTION_STRINGS, strings.strings, toolchain::types_state, binary = true)
+    make_global_data(REFLECTION_NUM_TYPES, count, toolchain::types_state)
 }
 
 var fun_load_types: &scope::Value
@@ -9738,17 +9814,17 @@ export def generate_reflection_data_queued -> &io::ByteStream, &UniquedStrings, 
         let block = make_block()
         let call = make_insn(InsnKind::CALL)
 
-        let strings_ident = "__reflection_strings_" + fun_load_types_count
+        let strings_ident = intern("__reflection_strings_" + fun_load_types_count)
         fun_load_types_count += 1
 
         let args = allocate_ref(Value, 4)
-        args(0) = [ kind = ValueKind::GLOBAL, name = "__reflection_data", tpe = pointer(builtins::uint8_)] !Value
+        args(0) = [ kind = ValueKind::GLOBAL, symbol = REFLECTION_DATA, tpe = pointer(builtins::uint8_)] !Value
         args(1) = [ kind = ValueKind::INT, tpe = builtins::uint64_, i = data.data().size ] !Value
         args(2) = [ kind = ValueKind::INT, tpe = builtins::uint64_, i = all_types.size ] !Value
-        args(3) = [ kind = ValueKind::GLOBAL, name = strings_ident, tpe = pointer(builtins::char_)]
+        args(3) = [ kind = ValueKind::GLOBAL, symbol = strings_ident, tpe = pointer(builtins::char_)]
 
         call.value.call = [
-            name = [ kind = ValueKind::GLOBAL, name = fun_load_types.fdef.name ] !Value,
+            name = [ kind = ValueKind::GLOBAL, symbol = fun_load_types.fdef.name ] !Value,
             ret = NO_VALUE,
             args = args
         ] !InsnCall
@@ -9756,7 +9832,7 @@ export def generate_reflection_data_queued -> &io::ByteStream, &UniquedStrings, 
         block.insn.push(call)
 
         // load globals
-        state.globals("__reflection_data") = data.data().value
+        state.globals(REFLECTION_DATA) = data.data().value
 
         let sz = strings.strings.data().size
         let strings_data = state.mem.allocate(sz)
@@ -9769,7 +9845,7 @@ export def generate_reflection_data_queued -> &io::ByteStream, &UniquedStrings, 
         evalbc::eval(bytecode::to_bytecode(block), state.module)
 
         // remove this so that it doesn't get cleaned up later, we're just borrowing it inside this function
-        state.globals.remove("__reflection_data")
+        state.globals.remove(REFLECTION_DATA)
     }
 
     return data, strings, all_types.size
@@ -9787,6 +9863,10 @@ def write_zt(uniqued: &UniquedStrings, s: Str) -> int {
     let val = uniqued.strings.write_zt(s)
     uniqued.map(s) = val
     return val !int
+}
+
+def write_zt(uniqued: &UniquedStrings, s: Symbol) -> int {
+    return write_zt(uniqued, s.to_owned())
 }
 
 def generate_reflection_data_2(tpe: &typechecking::Type, data: &ByteStream, strings: &UniquedStrings) {
@@ -9952,9 +10032,9 @@ def generate_reflection_data_1(tpe: &typechecking::Type, data: &ByteStream, stri
 
 export def make_result -> &Result {
     return [
-        functions = map::make(type &Function),
-        structures = map::make(type typechecking::TypeId),
-        globals = map::make(type &Global),
+        functions = map::make(Symbol, type &Function),
+        structures = map::make(Symbol, type typechecking::TypeId),
+        globals = map::make(Symbol, type &Global),
         metadata = map::make(type &Value),
         meta_mapping = map::make(int),
         ditypes = set::make(typechecking::TypeId)
@@ -9968,7 +10048,7 @@ export def make_state(module: &toolchain::Module) -> &State {
         loops = vector::make(LoopState),
         discope = vector::make(type &Value),
         current_block = make_block(),
-        globals = map::make(type *),
+        globals = map::make(Symbol, type *),
         function_stack = vector::make(type &Function),
         mem = arena::make()
     ] !&State
@@ -10017,11 +10097,13 @@ export def predeclare_functions(module: &toolchain::Module) {
     }
 }
 
+let REF_VALUE = intern("__ref.value")
+
 export def generate_vtable_function(function: &Function, fdef: typechecking::FunctionDef, ref state: State) {
     let ftpe = fdef.to_type().resolve()
     let first_param = ftpe.parameter_t(0).tpe
 
-    debug::trace("Generating vtable function for ", fdef.name)
+    debug::trace("Generating vtable function for ", to_owned(fdef.name))
 
     function.bytecode = null
     function.block = make_block()
@@ -10039,7 +10121,7 @@ export def generate_vtable_function(function: &Function, fdef: typechecking::Fun
     // Extract type
     let ref_tpe = state.extract_value(
         typechecking::pointer(builtins::type_t()), 
-        [ kind = ValueKind::LOCAL, tpe = first_param, name = "__ref.value"] !Value,
+        [ kind = ValueKind::LOCAL, tpe = first_param, symbol = REF_VALUE] !Value,
         [2]
     )
     let tpe_deref = state.load(builtins::type_t(), ref_tpe)
@@ -10088,7 +10170,7 @@ export def generate_vtable_function(function: &Function, fdef: typechecking::Fun
 
             var kind = 0
             if not fun {
-                if function.unmangled.starts_with("__set_") and function.unmangled.ends_with("__") {
+                if function.unmangled.to_view().starts_with("__set_") and function.unmangled.to_view().ends_with("__") {
                     kind = 1
                 } else if function.args.length == 1 {
                     kind = 2
@@ -10120,14 +10202,14 @@ export def generate_vtable_function(function: &Function, fdef: typechecking::Fun
             switch_values.push(svalue)
 
             let target_type = fun.to_type().resolve().parameter_t(0).tpe if fun else implementor.id
-            let reference = convert_ref_to_ref(target_type, [ kind = ValueKind::LOCAL, tpe = first_param, name = "__ref.value"] !Value, null, state)
+            let reference = convert_ref_to_ref(target_type, [ kind = ValueKind::LOCAL, tpe = first_param, symbol = REF_VALUE] !Value, null, state)
             
             if kind == 0 {
                 let args = allocate_ref(Value, vector::length(ftpe.parameter_t))
                 args(0) = reference
                 for var i in 1..vector::length(ftpe.parameter_t) {
                     let np = ftpe.parameter_t(i)
-                    args(i) = [ kind = ValueKind::LOCAL, tpe = np.tpe, name = np.name + ".value" ] !Value
+                    args(i) = [ kind = ValueKind::LOCAL, tpe = np.tpe, symbol = intern(np.name.to_view() + ".value") ] !Value
                 }
                 let r = state.call(fun.name, ret_tpe, args)
                 state.ret(r)
@@ -10135,7 +10217,8 @@ export def generate_vtable_function(function: &Function, fdef: typechecking::Fun
                 // Setter 
                 var deref = state.extract_value(pointer(implementor.tpe), reference, [1])
                 var value = state.load(implementor.tpe, deref)
-                let name = function.unmangled.substring(6, function.unmangled.length() - 2).to_string()
+                let fun_unmangled = function.unmangled.to_view()
+                let name = intern(fun_unmangled.substring(6, fun_unmangled.length() - 2).to_string())
                 var findex: size_t = 0
                 for var field in implementor.tpe.resolve().fields {
                     if field.name == name {
@@ -10144,7 +10227,7 @@ export def generate_vtable_function(function: &Function, fdef: typechecking::Fun
                 }
 
                 let np = ftpe.parameter_t(1)
-                let arg = [ kind = ValueKind::LOCAL, tpe = np.tpe, name = np.name + ".value" ] !Value
+                let arg = [ kind = ValueKind::LOCAL, tpe = np.tpe, symbol = intern(np.name.to_view() + ".value") ] !Value
                 value = state.insert_value(implementor.tpe, value, arg, [findex !int])
                 state.store(deref, value)
                 state.ret(NO_VALUE)
@@ -10200,8 +10283,8 @@ export def generate_vtable_function(function: &Function, fdef: typechecking::Fun
     push_label(end_label, state)
     swtch.value.switch_.otherwise = end_label
 
-    import_cstd_function("abort", state)
-    state.call("abort", 0, [] ![Value])
+    import_cstd_function(ABORT, state)
+    state.call(ABORT, 0, [] ![Value])
 
     state.module.imported.add(function.name)
     push_insn(make_insn(InsnKind::UNREACHABLE), state)
@@ -10267,9 +10350,9 @@ export def compile(ref state: State, is_main: bool, no_cleanup: bool = false) {
     toolchain::progress_update(state.module, toolchain::ProgressUpdate::START) 
 
     // Import required functions
-    import_cstd_function("malloc", state)
-    import_cstd_function("free", state)
-    import_cstd_function("strlen", state)
+    import_cstd_function(MALLOC, state)
+    import_cstd_function(FREE, state)
+    import_cstd_function(STRLEN, state)
 
     let node = state.module.node
     assert(node.kind == parser::NodeKind::PROGRAM)
@@ -10300,7 +10383,7 @@ export def compile(ref state: State, is_main: bool, no_cleanup: bool = false) {
     state.current_block = state.module.code
     state.function_stack.push(main_function)
 
-    if builtins::builtins.fields.contains("DEBUG_REF_CYCLES") {
+    if builtins::builtins.fields.contains(debug_ref_cycles) {
         state.file_name_value = make_global_string(state.module.module, state, is_function_scoped = false)
     }
 
@@ -10372,7 +10455,7 @@ export def compile(ref state: State, is_main: bool, no_cleanup: bool = false) {
         let difile = [
             kind = ValueKind::DEBUG_INFO,
             metadata = true,
-            name = "DIFile",
+            str = "DIFile",
             debug_values = dvalues1
         ] !&Value
         state.difile = push_meta(difile, state)
@@ -10403,7 +10486,7 @@ export def compile(ref state: State, is_main: bool, no_cleanup: bool = false) {
             kind = ValueKind::DEBUG_INFO,
             metadata = true,
             distinct = true,
-            name = "DICompileUnit",
+            str = "DICompileUnit",
             debug_values = dvalues2
         ] !&Value
         state.diunit = push_meta(diunit, state)
@@ -10546,7 +10629,7 @@ export def compile(ref state: State, is_main: bool, no_cleanup: bool = false) {
 
             let debug_values = allocate_ref(DebugParam, 6)
             debug_values(0) = [
-                name = "name", value = [ kind = DebugValueKind::STRING, s = (@global).name ] !DebugValue
+                name = "name", value = [ kind = DebugValueKind::STRING, s = global.name.to_owned() ] !DebugValue
             ] !DebugParam
             debug_values(1) = [
                 name = "scope", value = meta_to_debug_value(state.diunit)
@@ -10555,18 +10638,18 @@ export def compile(ref state: State, is_main: bool, no_cleanup: bool = false) {
                 name = "file", value = meta_to_debug_value(state.difile)
             ] !DebugParam
             debug_values(3) = [
-                name = "line", value = [ kind = DebugValueKind::INT, i = (@global).line + 1 ] !DebugValue
+                name = "line", value = [ kind = DebugValueKind::INT, i = global.line + 1 ] !DebugValue
             ] !DebugParam
             debug_values(4) = [
-                name = "type", value = meta_to_debug_value(di_type((@global).tpe, state))
+                name = "type", value = meta_to_debug_value(di_type(global.tpe, state))
             ] !DebugParam
             debug_values(5) = [
-                name = "isDefinition", value = [ kind = DebugValueKind::BOOL, i = (not (@global).external) !int ] !DebugValue
+                name = "isDefinition", value = [ kind = DebugValueKind::BOOL, i = (not global.external) !int ] !DebugValue
             ] !DebugParam
 
             let diglobal = [
                 kind = ValueKind::DEBUG_INFO,
-                name = "DIGlobalVariable",
+                str = "DIGlobalVariable",
                 debug_values = debug_values,
                 distinct = true
             ] !&Value
@@ -10582,7 +10665,7 @@ export def compile(ref state: State, is_main: bool, no_cleanup: bool = false) {
 
             let diglobal_expr = [
                 kind = ValueKind::DEBUG_INFO,
-                name = "DIGlobalVariableExpression",
+                str = "DIGlobalVariableExpression",
                 debug_values = debug_values2
             ] !&Value
             let diglobal_exprp = push_meta(diglobal_expr, state)
@@ -10614,10 +10697,10 @@ export def compile(ref state: State, is_main: bool, no_cleanup: bool = false) {
             }
 
             // Create destructor
-            insert_destructor([ kind = ValueKind::GLOBAL, tpe = pointer(value.get_type()), name = value.assembly_name(state) ] !Value, null, state)
+            insert_destructor([ kind = ValueKind::GLOBAL, tpe = pointer(value.get_type()), symbol = value.assembly_name(state) ] !Value, null, state)
         }
 
-        if builtins::builtins.fields.contains("DEBUG_REF_CYCLES") and state.module.module == "main" {
+        if builtins::builtins.fields.contains(debug_ref_cycles) and state.module.module == "main" {
             let fdef = toolchain::find_module("std").scope.get(parser::make_identifier("find_cycles")).fdef
             predeclare_function(fdef, state.module)
             state.module.imported.add(fdef.name)

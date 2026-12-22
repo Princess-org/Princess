@@ -15,6 +15,7 @@ import debug
 import evalbc
 import codegen
 import serialize
+import intern
 
 export var trace: bool = false
 
@@ -141,21 +142,21 @@ def push_insn(block: &Block, insn: Instruction) {
 
 type Cfg = struct {
     value_count: uint64
-    named_values: &SMap(int)
+    named_values: &Map(Symbol, int)
     call_signatures: &Vector(typechecking::Signature)
-    globals: &SMap(uint64)
+    globals: &Map(Symbol, uint64)
     last_global: uint64
-    variables: &SMap(Variable)
+    variables: &Map(Symbol, Variable)
     local_offset: uint64
     blocks: &SMap(&Block)
     blocks_by_index: &Vector(&Block)
     start: weak &Block
     ends: &Vector(weak &Block)
     max_stack_size: uint64
-    captures: &SMap(int)
+    captures: &Map(Symbol, int)
 }
 
-def add_global(cfg: *Cfg, name: Str) -> uint64 {
+def add_global(cfg: *Cfg, name: Symbol) -> uint64 {
     if cfg.globals.contains(name) {
         return cfg.globals(name)
     }
@@ -173,14 +174,14 @@ export def round_up(num: uint64, multiple: uint64) -> uint64 {
 
 def create_cfg(block: &compiler::Block) -> Cfg {
     assert block != null
-    let globals = map::make(uint64)
-    let variables = map::make(Variable)
+    let globals = map::make(Symbol, uint64)
+    let variables = map::make(Symbol, Variable)
     let blocks = map::make(type &Block)
     let blocks_by_index = vector::make(type &Block)
     let ends = vector::make(type weak &Block)
     var local_offset = 0
     var value_count = 0
-    var named_values = map::make(int)
+    var named_values = map::make(Symbol, int)
 
     var first_block: &Block
     var index = 0
@@ -205,7 +206,7 @@ def create_cfg(block: &compiler::Block) -> Cfg {
         // Pick up alloca instructions and turn them into stack variables
         for var insn in new_block.cblock.insn {
             if insn.kind == compiler::InsnKind::ALLOCA {
-                let var_name = insn.value.alloca.ret.name
+                let var_name = insn.value.alloca.ret.symbol
                 let var_type = insn.value.alloca.ret.tpe
                 let size = round_up(var_type.resolve().size, 8)
                 variables(var_name) = [
@@ -239,10 +240,10 @@ def create_cfg(block: &compiler::Block) -> Cfg {
                     case InsnKind::CALL
                         ret = insn.value.call.ret
                 }
-                if ret.kind == compiler::ValueKind::LOCAL and ret.i == 0 and ret.name {
+                if ret.kind == compiler::ValueKind::LOCAL and ret.i == 0 and ret.symbol {
                     let size = round_up(ret.tpe.resolve().size, 8)
-                    variables(ret.name) = [
-                        name = ret.name,
+                    variables(ret.symbol) = [
+                        name = ret.symbol,
                         tpe = ret.tpe,
                         size = size,
                         stack_index = local_offset,
@@ -323,7 +324,7 @@ def create_cfg(block: &compiler::Block) -> Cfg {
         blocks_by_index = blocks_by_index,
         start = first_block,
         ends = ends,
-        captures = map::make(int)
+        captures = map::make(Symbol, int)
     ] !Cfg
 }
 
@@ -368,10 +369,10 @@ def expect_value(cfg: *Cfg, block: &Block, loc: compiler::Value) {
             // Actual local variable
             expect_stack_value(block.stack, loc.i - 1 + cfg.value_count, loc.tpe)
         } else {
-            if cfg.named_values.contains(loc.name) {
-                expect_stack_value(block.stack, cfg.named_values(loc.name), loc.tpe)
+            if cfg.named_values.contains(loc.symbol) {
+                expect_stack_value(block.stack, cfg.named_values(loc.symbol), loc.tpe)
             } else {
-                let variable = cfg.variables(loc.name)
+                let variable = cfg.variables(loc.symbol)
                 if variable.is_value {
                     block.push_insn([ 
                         op = Opcode::LOAD, 
@@ -387,7 +388,7 @@ def expect_value(cfg: *Cfg, block: &Block, loc: compiler::Value) {
     } else if loc.kind == compiler::ValueKind::GLOBAL {
         block.push_insn([ 
             op = Opcode::ADDROFGLOBAL, 
-            arg1 = add_global(cfg, loc.name)
+            arg1 = add_global(cfg, loc.symbol)
         ] !Instruction)
     } else {
         let tpe = loc.tpe.resolve()
@@ -545,10 +546,10 @@ def push_stack_value(cfg: *Cfg, block: &Block, loc: compiler::Value) {
     var loc_index: int64 = 0 
     if loc.i > 0 {
         loc_index = loc.i - 1 + cfg.value_count
-    } else if cfg.named_values.contains(loc.name) {
-        loc_index = cfg.named_values(loc.name)
-    } else if cfg.variables.contains(loc.name) {
-        let variable = cfg.variables(loc.name)
+    } else if cfg.named_values.contains(loc.symbol) {
+        loc_index = cfg.named_values(loc.symbol)
+    } else if cfg.variables.contains(loc.symbol) {
+        let variable = cfg.variables(loc.symbol)
         assert variable.is_value
         block.push_insn([ 
             op = Opcode::STORE, 
@@ -591,11 +592,11 @@ def push_stack_value(cfg: *Cfg, block: &Block, loc: compiler::Value) {
         }
     }
 
-    if cfg.captures.contains(loc.name) {
+    if cfg.captures.contains(loc.symbol) {
         block.push_insn([ 
             op = Opcode::STORECAPTURE,
             arg1 = loc.tpe.resolve().size,
-            arg2 = cfg.captures(loc.name)
+            arg2 = cfg.captures(loc.symbol)
         ] !Instruction)
     }
 
@@ -876,8 +877,8 @@ def store_value(cfg: *Cfg, block: &Block, value: compiler::Value, loc: compiler:
         expect_value(cfg, block, value)
         expect_value(cfg, block, loc)
 
-        if cfg.captures.contains(loc.name) {
-            let capture_index = cfg.captures(loc.name)
+        if cfg.captures.contains(loc.symbol) {
+            let capture_index = cfg.captures(loc.symbol)
             block.push_insn([ op = Opcode::STORECAPTURE, arg1 = size, arg2 = capture_index ] !Instruction)
         }
     } else {
@@ -885,8 +886,8 @@ def store_value(cfg: *Cfg, block: &Block, value: compiler::Value, loc: compiler:
         let mem = allocate_ref(uint8, vsize)
         serialize(mem.value, tpe, value)
 
-        if cfg.captures.contains(loc.name) {
-            let capture_index = cfg.captures(loc.name)
+        if cfg.captures.contains(loc.symbol) {
+            let capture_index = cfg.captures(loc.symbol)
             block.push_insn([ op = Opcode::POP, arg1 = sizer / 8 ] !Instruction)
             block.push_insn([ op = Opcode::STORECAPTURE, arg1 = size, arg2 = capture_index ] !Instruction)
             block.push_insn([ op = Opcode::PUSH, arg1 = vsize, value = mem ] !Instruction)
@@ -1068,7 +1069,7 @@ def to_bytecode(cfg: *Cfg, block: &Block, queue: &Set(&Block), visited: &Set(&Bl
             ] !Instruction)
         case compiler::InsnKind::CALL
             if insn.value.call.name.kind == compiler::ValueKind::GLOBAL {
-                let name = insn.value.call.name.name
+                let name = insn.value.call.name.symbol.to_owned()
                 if starts_with(name, "llvm.") { continue }
             }
             let size = insn.value.call.args.size 
@@ -1113,7 +1114,7 @@ def to_bytecode(cfg: *Cfg, block: &Block, queue: &Set(&Block), visited: &Set(&Bl
 
                     block.push_insn([ 
                         op = Opcode::CALLVA, 
-                        arg1 = add_global(cfg, insn.value.call.name.name),
+                        arg1 = add_global(cfg, insn.value.call.name.symbol),
                         arg2 = insn.value.call.args.size,
                         value = params,
                         stack_change = stack_change
@@ -1121,7 +1122,7 @@ def to_bytecode(cfg: *Cfg, block: &Block, queue: &Set(&Block), visited: &Set(&Bl
                 } else {
                     block.push_insn([ 
                         op = Opcode::CALLG, 
-                        arg1 = add_global(cfg, insn.value.call.name.name),
+                        arg1 = add_global(cfg, insn.value.call.name.symbol),
                         arg2 = insn.value.call.args.size,
                         stack_change = stack_change
                     ] !Instruction)
@@ -1152,14 +1153,14 @@ def to_bytecode(cfg: *Cfg, block: &Block, queue: &Set(&Block), visited: &Set(&Bl
                         for var j in 0..(argsz / 8) {
                             expected_stack.push([ variable = index, sub_index = j ] !StackValue)
                         }
-                    } else if cfg.named_values.contains(arg.name) {
-                        let index = cfg.named_values(arg.name)
+                    } else if cfg.named_values.contains(arg.symbol) {
+                        let index = cfg.named_values(arg.symbol)
                         for var j in 0..(argsz / 8) {
                             expected_stack.push([ 
                                 variable = index, sub_index = j 
                             ] !StackValue)
                         }
-                    } else if cfg.variables.contains(arg.name) {
+                    } else if cfg.variables.contains(arg.symbol) {
                         for var j in 0..(argsz / 8) {
                             expected_stack.push([ variable = -i - 1, sub_index = j ] !StackValue)
                         }
@@ -1180,12 +1181,12 @@ def to_bytecode(cfg: *Cfg, block: &Block, queue: &Set(&Block), visited: &Set(&Bl
             for var k in 0..size {
                 let i = (size - 1 - k) !int
                 let arg = insn.value.call.args(i)
-                if arg.kind == compiler::ValueKind::LOCAL and (arg.i > 0 or cfg.named_values.contains(arg.name)) {
+                if arg.kind == compiler::ValueKind::LOCAL and (arg.i > 0 or cfg.named_values.contains(arg.symbol)) {
                     var index: int
                     if arg.i > 0 {
                         index = (arg.i - 1 + cfg.value_count) !int
                     } else {
-                        index = cfg.named_values(arg.name)
+                        index = cfg.named_values(arg.symbol)
                     }
                     let argsz = round_up(arg.tpe.resolve().size, 8)
                     for var j in 0..(argsz / 8) {
@@ -1197,7 +1198,7 @@ def to_bytecode(cfg: *Cfg, block: &Block, queue: &Set(&Block), visited: &Set(&Bl
             for var i in 0..size {
                 //let i = (size - 1 - k) !int
                 let arg = insn.value.call.args(i)
-                if (arg.kind == compiler::ValueKind::LOCAL and arg.i == 0 and cfg.variables.contains(arg.name)) or 
+                if (arg.kind == compiler::ValueKind::LOCAL and arg.i == 0 and cfg.variables.contains(arg.symbol)) or 
                     arg.kind == compiler::ValueKind::GLOBAL {
 
                     let argsz = round_up(arg.tpe.resolve().size, 8)
@@ -1212,7 +1213,7 @@ def to_bytecode(cfg: *Cfg, block: &Block, queue: &Set(&Block), visited: &Set(&Bl
                 }
             } 
 
-            bctrace("Call instruction: ", insn.value.call.name.name, "\n")
+            bctrace("Call instruction: ", insn.value.call.name.symbol.to_owned(), "\n")
             bctrace("Expected stack before call: ")
             print_stack(expected_stack)
             bctrace("\n")
@@ -1423,26 +1424,28 @@ export def to_bytecode(function: &compiler::Function, captures: compiler::Value.
     return to_bytecode(function.block, function.args, function.ret, function.name, captures)
 }
 
+let INLINE = intern("<inline>")
+
 export def to_bytecode(block: &compiler::Block, captures: compiler::Value...) -> &Program {
-    return to_bytecode(block, vector::make(typechecking::NamedParameter), 0, "<inline>", captures)
+    return to_bytecode(block, vector::make(typechecking::NamedParameter), 0, INLINE, captures)
 }
 
-export def to_bytecode(block: &compiler::Block, args: &Vector(typechecking::NamedParameter), return_value: &typechecking::Type, name: Str, captures: compiler::Value...) -> &Program {
-    bctrace("Creating bytecode for function: ", name, "\n")
+export def to_bytecode(block: &compiler::Block, args: &Vector(typechecking::NamedParameter), return_value: &typechecking::Type, name: Symbol, captures: compiler::Value...) -> &Program {
+    bctrace("Creating bytecode for function: ", to_owned(name), "\n")
     
     let cfg = create_cfg(block)
-    let capture_names = map::make(uint64, Str)
+    let capture_names = map::make(uint64, Symbol)
 
     var capture_count = 0
     for var capture in captures {
-        cfg.captures(capture.name) = capture_count
-        capture_names(capture_count !uint64) = capture.name
+        cfg.captures(capture.symbol) = capture_count
+        capture_names(capture_count !uint64) = capture.symbol
         capture_count += 1
     }
 
     for var i in 0..args.length {
         let param = args(i)
-        cfg.named_values(param.name + ".value") = cfg.value_count !int
+        cfg.named_values(intern(param.name.to_view() + ".value")) = cfg.value_count !int
         cfg.value_count += 1
     }
 
@@ -1670,24 +1673,24 @@ export def to_bytecode(block: &compiler::Block, args: &Vector(typechecking::Name
     // which have to be patched after the code generation is complete
     let label_map = map::make(uint64, uint32)
 
-    let globals_inverse = vector::make(Str)
+    let globals_inverse = vector::make(Symbol)
     globals_inverse.resize(cfg.globals.size )
     for var e in cfg.globals {
         globals_inverse(e.value) = e.key
     }
 
     let program = [
-        name = name,
+        name = name.to_owned(),
         globals = globals_inverse,
         call_signatures = cfg.call_signatures,
         code = code,
         locals_size = cfg.local_offset,
-        captures = map::make(type *),
+        captures = map::make(Symbol, type *),
         capture_names = capture_names
     ] !&Program
 
     for var capture in captures {
-        program.captures(capture.name) = null
+        program.captures(capture.symbol) = null
     }
 
     if return_value {

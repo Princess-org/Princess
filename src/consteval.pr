@@ -16,6 +16,7 @@ import debug
 import errors
 import serialize
 import codegen
+import intern
 
 export let const_module = toolchain::make_module(
     filename = "",
@@ -52,6 +53,8 @@ export def copy_state(ref state: typechecking::State) -> &typechecking::State {
     return new_state
 }
 
+let MAIN = intern("main")
+
 def set_current_function -> &compiler::Function {
     let block = compiler::make_block()
     var is_ctfe = false
@@ -60,12 +63,12 @@ def set_current_function -> &compiler::Function {
         is_ctfe = previous_function.is_ctfe
     }
     let function = [
-        name = "main",
-        unmangled = "main",
+        name = MAIN,
+        unmangled = MAIN,
         forward_declare = true,
         allocas = vector::make(type &compiler::Insn),
         block = block,
-        function_locals = set::make(),
+        function_locals = set::make(Symbol),
         is_ctfe = is_ctfe
     ] !&compiler::Function
     compiler_state.function_stack.push(function)
@@ -249,7 +252,7 @@ export def evaluate_parameter(
         var result = compiler::walk_expression(param.value.param.value, compiler_state)
         vector::insert(function.block.insn, 0, function.allocas)
 
-        let gvalue = compiler::make_global_value(tpe, context_fun.fdef.name + "::default_param." + name, null, compiler_state, is_function_scoped = false)
+        let gvalue = compiler::make_global_value(tpe, context_fun.fdef.name.to_view() + "::default_param." + name, null, compiler_state, is_function_scoped = false)
 
         let program = compile_and_eval(result)
         function_queue = prev_queue
@@ -264,7 +267,7 @@ export def evaluate_parameter(
                 evalbc::set(compiler_state.module, gvalue, result)
             }
 
-            let global = evalbc::serialize_value(gvalue.name, result, state.module, compiler_state)
+            let global = evalbc::serialize_value(gvalue.symbol, result, state.module, compiler_state)
             if global.value {
                 value = global.value
 
@@ -273,7 +276,7 @@ export def evaluate_parameter(
                 }
             } else {
                 global.private = false
-                value = [ kind = compiler::ValueKind::GLOBAL, tpe = typechecking::pointer(global.tpe), name = global.name ] !&compiler::Value
+                value = [ kind = compiler::ValueKind::GLOBAL, tpe = typechecking::pointer(global.tpe), symbol = global.name ] !&compiler::Value
 
                 if not typechecking::is_assignable(tpe, global.tpe, state.scope) {
                     errors::errorn(param.value.param.value, debug::type_to_str(global.tpe), " is not assignable to ", debug::type_to_str(tpe))
@@ -296,7 +299,7 @@ export def evaluate_parameter(
 
         // Set the value for codegen
         if value.kind != compiler::ValueKind::GLOBAL {
-            let global = state.module.result.globals(gvalue.name)
+            let global = state.module.result.globals(gvalue.symbol)
             global.value = value
         }
 
@@ -350,6 +353,8 @@ def walk_Lambda(node: &parser::Node, ref state: typechecking::State) {
     }
 }
 
+let ENV = intern("env")
+
 export def walk_Def(node: &parser::Node, function: &compiler::Function, ref state: typechecking::State) {
     let share = node.value.def_.share
     let name = node.value.def_.name
@@ -378,7 +383,7 @@ export def walk_Def(node: &parser::Node, function: &compiler::Function, ref stat
     if test {
         parameter_t.push([
             kw = parser::VarDecl::LET,
-            name = "env",
+            name = ENV,
             tpe = typechecking::make_type_ref(pointer(builtins::test_environment_t()))
         ] !NamedParameterPre)
     }
@@ -453,7 +458,7 @@ export def walk_Def(node: &parser::Node, function: &compiler::Function, ref stat
         }
     }
 
-    var fdef = typechecking::function_def(parser::identifier_to_str(name), parameter_t, return_t, state.module, extern, test = test) !&FunctionDef
+    var fdef = typechecking::function_def(parser::identifier_to_symbol(name), parameter_t, return_t, state.module, extern, test = test) !&FunctionDef
     //tpe.node = node
     let current_function = errors::current_function
     let current_signature = errors::current_signature
@@ -518,8 +523,8 @@ export def walk_Def(node: &parser::Node, function: &compiler::Function, ref stat
         function = [
             fdef = @fdef,
             module = state.module,
-            locals = map::make(typechecking::TypeId),
-            unmangled = parser::identifier_to_str(name),
+            locals = map::make(Symbol, typechecking::TypeId),
+            unmangled = parser::identifier_to_symbol(name),
             is_closure = node.parent != null and node.parent.kind != parser::NodeKind::PROGRAM,
             scope = state.scope,
             inner_scope = node.inner_scope,
@@ -542,7 +547,7 @@ export def walk_Def(node: &parser::Node, function: &compiler::Function, ref stat
 
     function.optional = optional
 
-    debug::trace("Consteval: ", fdef.name)
+    debug::trace("Consteval: ", to_owned(fdef.name))
 
     // TODO Move this to typechecking maybe
     /*
@@ -565,6 +570,9 @@ export def walk_Def(node: &parser::Node, function: &compiler::Function, ref stat
     errors::current_signature = current_signature
     node.fdef = fdef
 }
+
+let ENUM = intern("enum")
+let TO_STRING = intern("to_string")
 
 export def walk_TypeDecl(node: &parser::Node, ref state: typechecking::State) {
     let share = node.value.type_decl.share
@@ -610,7 +618,7 @@ export def walk_TypeDecl(node: &parser::Node, ref state: typechecking::State) {
 
         var tpe: TypeId
         var exists = false
-        let svalue = state.module.scope.fields.get_or_default(parser::identifier_to_str(name), null)
+        let svalue = state.module.scope.fields.get_or_default(parser::identifier_to_symbol(name), null)
         if svalue and svalue.kind == scope::ValueKind::TYPE {
             tpe = svalue.tpe.resolve(state.module.scope)
             if tpe != 0 and svalue.is_cached { 
@@ -633,8 +641,8 @@ export def walk_TypeDecl(node: &parser::Node, ref state: typechecking::State) {
                     _tpe = inner
                 ] !&typechecking::Type
 
-                enum_tpe.name = parser::identifier_to_str(name)
-                enum_tpe.type_name = typechecking::append_module(enum_tpe.name, value.loc.module)
+                enum_tpe.name = parser::identifier_to_symbol(name)
+                enum_tpe.type_name = typechecking::append_module(enum_tpe.name.to_owned(), value.loc.module).intern()
                 enum_tpe.defmodule = state.module
                 enum_tpe.size = inner.resolve().size
                 enum_tpe.align = inner.resolve().align
@@ -663,11 +671,11 @@ export def walk_TypeDecl(node: &parser::Node, ref state: typechecking::State) {
                 // Create to_string function
                 let parameter_t = vector::make(typechecking::NamedParameterPre)
                 let return_t = vector::make(type &typechecking::TypeRef)
-                parameter_t.push([ name = "enum", tpe = typechecking::make_type_ref(tpe)] !typechecking::NamedParameterPre)
+                parameter_t.push([ name = ENUM, tpe = typechecking::make_type_ref(tpe)] !typechecking::NamedParameterPre)
                 return_t.push(typechecking::make_type_ref(builtins::string_))
 
                 let ident = parser::make_identifier("to_string")
-                let fdef = typechecking::function_def("to_string", parameter_t, return_t, state.module)
+                let fdef = typechecking::function_def(TO_STRING, parameter_t, return_t, state.module)
                 let v = scope::create_function(state.scope, ident, parser::ShareMarker::EXPORT, fdef)
                 v.identifier = ident
                 left.svalue = scope::create_type(state.scope, name, share, typechecking::make_type_ref(tpe), scope::Phase::DEFINED, null)
@@ -690,7 +698,7 @@ export def walk_TypeDecl(node: &parser::Node, ref state: typechecking::State) {
                             kind = typechecking::TypeKind::STUB, 
                             id = tpe,
                             defmodule = state.scope.module, 
-                            name = parser::identifier_to_str(name) 
+                            name = parser::identifier_to_symbol(name) 
                         ] !&typechecking::Type
                         register(tpe, stub)
                     }
@@ -704,8 +712,8 @@ export def walk_TypeDecl(node: &parser::Node, ref state: typechecking::State) {
         } else {
             let opaque = [ kind = typechecking::TypeKind::OPAQUE ] !&typechecking::Type
             opaque.id = tpe
-            opaque.name = parser::identifier_to_str(name)
-            opaque.type_name = typechecking::append_module(opaque.name, node.loc.module)
+            opaque.name = parser::identifier_to_symbol(name)
+            opaque.type_name = typechecking::append_module(opaque.name.to_owned(), node.loc.module).intern()
             opaque.defmodule = state.module
 
             register(tpe, opaque)
@@ -720,6 +728,9 @@ export def walk_TypeDecl(node: &parser::Node, ref state: typechecking::State) {
     let index = parent.body.index_of(node)
     parent.body.remove(index)
 }
+
+let COLONS = intern("::")
+let UNDERSCORE = intern("_")
 
 export def walk_top_VarDecl(node: &parser::Node, ref state: typechecking::State) {
     let share = node.value.var_decl.share
@@ -743,7 +754,7 @@ export def walk_top_VarDecl(node: &parser::Node, ref state: typechecking::State)
         // track dependencies
         var prev_var = state.current_variable
         var tmpvar = [ 
-            ident = scope::make_ident("::", state.module),
+            ident = scope::make_ident(COLONS, state.module),
             dependencies = set::make(scope::Ident)
         ] !&scope::Value
         state.current_variable = tmpvar
@@ -781,7 +792,7 @@ export def walk_top_VarDecl(node: &parser::Node, ref state: typechecking::State)
             let ident = n.value.id_decl.value
             if not ident.tpe { continue }
             
-            let g = [ kind = compiler::ValueKind::GLOBAL, name = ident.svalue.assembly_name(compiler_state), tpe = ident.tpe ] !compiler::Value
+            let g = [ kind = compiler::ValueKind::GLOBAL, symbol = ident.svalue.assembly_name(compiler_state), tpe = ident.tpe ] !compiler::Value
 
             let value = program.get(g, compiler_state.module)
             let global = evalbc::serialize_value(ident.svalue.assembly_name(compiler_state), value, state.module, compiler_state)
@@ -805,7 +816,7 @@ export def walk_top_VarDecl(node: &parser::Node, ref state: typechecking::State)
         let n = left(i)
         if n.kind == parser::NodeKind::ID_DECL {
             if n.value.id_decl.value {
-                if scope::last_path_element(n.value.id_decl.value) == "_" {
+                if scope::last_path_element(n.value.id_decl.value) == UNDERSCORE {
                     errors::errorn(n.value.id_decl.value, "Can't use underscore at top level")
                     continue
                 }
@@ -870,7 +881,7 @@ def walk_VarDecl(node: &parser::Node, ref state: typechecking::State) {
             let n = left(i)
             let name = n.value.id_decl.value
             let value = scope::get(state.scope, name)
-            let capture = [ kind = compiler::ValueKind::LOCAL, name = value.assembly_name(compiler_state), tpe = value.get_type() ] !compiler::Value
+            let capture = [ kind = compiler::ValueKind::LOCAL, symbol = value.assembly_name(compiler_state), tpe = value.get_type() ] !compiler::Value
 
             //print("Adding catpure ", capture.name, "\n")
             captures.push(capture)
@@ -1500,6 +1511,8 @@ export def consteval(module: &toolchain::Module) {
 
 export var time_spent: int64 = 0
 
+let __MAIN = intern("__main")
+
 export def consteval(ref state: typechecking::State) {
     toolchain::progress_update(state.module, ProgressUpdate::START)
 
@@ -1520,9 +1533,9 @@ export def consteval(ref state: typechecking::State) {
     //compiler::predeclare_functions(state.module)
 
     let function = [
-        unmangled = "__main",
+        unmangled = __MAIN,
         is_global = true,
-        locals = map::make(typechecking::TypeId)
+        locals = map::make(Symbol, typechecking::TypeId)
     ] !&compiler::Function
     node.value.program.function = function
 
@@ -1551,7 +1564,7 @@ export def consteval(node: &parser::Node, ref state: typechecking::State) {
     
     let function = [
         is_global = true,
-        locals = map::make(typechecking::TypeId)
+        locals = map::make(Symbol, typechecking::TypeId)
     ] !&compiler::Function
     node.value.program.function = function
 

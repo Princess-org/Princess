@@ -10,6 +10,7 @@ import builtins
 import compiler
 import errors
 import consteval
+import intern
 
 export type IdentKind = enum {
     UNKNOWN; VALUE; FUNCTION; TYPE; IMPLEMENTS
@@ -18,8 +19,8 @@ export type IdentKind = enum {
 // This is used to uniquely identify a value
 export type Ident = struct {
     kind: IdentKind
-    name: Str
-    signature: Str
+    name: Symbol
+    signature: Symbol
     _hash: uint64
     _contents_hash: uint64
     module: weak &toolchain::Module
@@ -31,8 +32,8 @@ export type ImportedModule = struct {
 }
 
 export def make_ident(
-    name: Str, module: &toolchain::Module = null, 
-    hash: uint64 = 0, contents_hash: uint64 = 0, signature: &Str = null,
+    name: Symbol, module: &toolchain::Module = null, 
+    hash: uint64 = 0, contents_hash: uint64 = 0, signature: Symbol = 0,
     kind: IdentKind = IdentKind::UNKNOWN
 ) -> Ident {
     
@@ -40,7 +41,7 @@ export def make_ident(
     return [
         kind = kind,
         name = name,
-        signature = @signature,
+        signature = signature,
         module = module,
         _hash = hash,
         _contents_hash = contents_hash
@@ -133,10 +134,10 @@ export type Value = struct {
     share: parser::ShareMarker
     modifier: parser::VarDecl
     // Name used by the source code
-    name: Str
+    name: Symbol
     // Name used by the assembly, might be suffixed with a number
     // in case of shadowed variables
-    _assembly_name: Str
+    _assembly_name: Symbol
     offset: size_t
 
     tpe: &typechecking::TypeRef
@@ -202,12 +203,12 @@ export def get_type(value: &Value) -> typechecking::TypeId {
     return value.tpe.resolve(value.module.scope)
 }
 
-export def assembly_name(value: &Value, ref state: compiler::State) -> Str {
-    if not value or not value.tpe { return [] !Str }
+export def assembly_name(value: &Value, ref state: compiler::State) -> Symbol {
+    if not value or not value.tpe { return 0 }
     if value.extern or value.global or value.kind == ValueKind::FUNCTION { 
         return value._assembly_name 
     }
-    return value._assembly_name + state.prefix + "." + value.offset
+    return intern(value._assembly_name.to_view() + state.prefix + "." + value.offset)
 }
 
 export def index_of(values: &Vector(&Value), value: &Value) -> int64 {
@@ -314,10 +315,10 @@ export type Scope = struct {
     // Counter for local scopes (shadowing)
     scope_count: int
     parents: &Vector(weak &Scope)
-    fields: &SMap(&Value)
+    fields: &Map(Symbol, &Value)
     // It is way cheaper to clear out temporaries by just clearing 
     // the map instead of removing each temporary one by one
-    temporaries: &SMap(&Value)
+    temporaries: &Map(Symbol, &Value)
     implicits: &Vector(&Value)
     // This is a list of imported scopes,
     // for resolving names from other modules without
@@ -403,7 +404,7 @@ export def create_dependency(this: &Value, other: &parser::Node, contents: bool 
             ident = other.value.type_constructor.name
         }
         if ident and ident.kind == parser::NodeKind::IDENTIFIER {
-            create_dependency(this, make_ident(parser::identifier_to_str(ident)))
+            create_dependency(this, make_ident(parser::identifier_to_symbol(ident)))
         }
     }
 }
@@ -412,7 +413,7 @@ export def create_dependency_on_impl(this: &Value, impl: &Impl) {
     if not this or not impl { return }
     if not impl.right { return }
 
-    let tname = to_string(impl.node.hash) !Str
+    let tname = intern(to_string(impl.node.hash) !Str)
     this.dependencies.add(make_ident(tname, 
         module = impl.module, hash = impl.node.hash, 
         kind = IdentKind::IMPLEMENTS
@@ -428,7 +429,7 @@ export def create_dependency_on_type(this: &Value, node: &parser::Node) {
             errors::errorn(node, "Unknown type")
         } else */
         if value { create_dependency(this, value) 
-        } else { create_dependency(this, make_ident(parser::identifier_to_str(node))) }
+        } else { create_dependency(this, make_ident(parser::identifier_to_symbol(node))) }
     } else if node.kind == parser::NodeKind::PTR_T or 
         node.kind == parser::NodeKind::REF_T or
         node.kind == parser::NodeKind::WEAK_REF_T or
@@ -465,6 +466,8 @@ export def create_dependency_on_type(this: &Value, node: &parser::Node) {
     // TODO Structural types
 }
 
+let DOUBLE_COLON = intern("::")
+
 export def create_dependency(this: &Value, other: &Value, contents: bool = false) {
     if toolchain::no_dependency_tracking { return }
     if not this or not other { return }
@@ -485,7 +488,7 @@ export def create_dependency(this: &Value, other: &Value, contents: bool = false
     if this.dependencies {
         this.dependencies.add(oi)
     }
-    if other.dependants and this.ident.signature != "::" {
+    if other.dependants and this.ident.signature != DOUBLE_COLON {
         other.dependants.add(this.ident)
     }
 }
@@ -525,8 +528,8 @@ export def enter_scope(parents: &Vector(weak &Scope), module: &toolchain::Module
     let s = [
         module = module,
         parents = parents,
-        fields = map::make(type &Value),
-        temporaries = map::make(type &Value),
+        fields = map::make(Symbol, type &Value),
+        temporaries = map::make(Symbol, type &Value),
         implicits = vector::make(type &Value),
         underscore_count = 0,
         is_global = is_global,
@@ -553,8 +556,8 @@ export def enter_function_scope(scope: &Scope, module: &toolchain::Module, is_gl
     return [
         module = module,
         parents = parents,
-        fields = map::make(type &Value),
-        temporaries = map::make(type &Value),
+        fields = map::make(Symbol, type &Value),
+        temporaries = map::make(Symbol, type &Value),
         implicits = vector::make(type &Value),
         is_function = true,
         is_global = is_global,
@@ -640,7 +643,7 @@ def find_functions(value: &Value, resolved: &SMap(&Vector(typechecking::Function
     }
 }
 
-def find_functions(scope: &Scope, name: Str, ret: &Vector(&Value), params: &Vector(typechecking::TypeId) = null, check_export: bool = false) {
+def find_functions(scope: &Scope, name: Symbol, ret: &Vector(&Value), params: &Vector(typechecking::TypeId) = null, check_export: bool = false) {
     for var e in scope.fields {
         let key = e.key
         var value = e.value
@@ -696,14 +699,14 @@ def find_functions(scope: &Scope, name: Str, ret: &Vector(&Value), params: &Vect
     }
 }
 
-export def find_functions(scope: &Scope, name: Str, params: &Vector(typechecking::TypeId) = null) -> &Vector(&Value) {
+export def find_functions(scope: &Scope, name: Symbol, params: &Vector(typechecking::TypeId) = null) -> &Vector(&Value) {
     let ret = vector::make(type &Value)
     find_functions(scope, name, ret, params)
     return ret
 }
 
 // TODO Duplicate code, we want a filter function
-def find_functions(scope: &Scope, tpe: &typechecking::Type, ret: &Vector(&Value), found: &SSet, check_export: bool = false) {
+def find_functions(scope: &Scope, tpe: &typechecking::Type, ret: &Vector(&Value), found: &Set(Symbol), check_export: bool = false) {
     if not scope { return }
     for var e in scope.fields {
         var value = e.value
@@ -754,12 +757,12 @@ def find_functions(scope: &Scope, tpe: &typechecking::Type, ret: &Vector(&Value)
 
 export def find_functions(scope: &Scope, tpe: &typechecking::Type) -> &Vector(&Value) {
     let ret = vector::make(type &Value)
-    let found = set::make()
+    let found = set::make(Symbol)
     find_functions(scope, tpe, ret, found)
     return ret
 }
 
-def find_all(scope: &Scope, ret: &Vector(&Value), found: &SSet, check_export: bool = false) {
+def find_all(scope: &Scope, ret: &Vector(&Value), found: &Set(Symbol), check_export: bool = false) {
     if not scope { return }
     for var e in scope.fields {
         var value = e.value
@@ -811,7 +814,7 @@ def find_all(scope: &Scope, ret: &Vector(&Value), found: &SSet, check_export: bo
 
 export def find_all(scope: &Scope, check_export: bool = false) -> &Vector(&Value) {
     let ret = vector::make(type &Value)
-    let found = set::make()
+    let found = set::make(Symbol)
     find_all(scope, ret, found, check_export)
     return ret
 }
@@ -1120,6 +1123,13 @@ export def remove(scope: &Scope, value: &Value) {
     value.next = null
 }
 
+let REF = intern("__ref")
+let PTR = intern("__ptr")
+let COPY = intern("__copy")
+let THIS = intern("__this")
+let DESTRUCT = intern("__destruct__")
+let CONSTRUCT = intern("__construct__")
+
 export def generate_function(scope: &Scope, node: &parser::Node, parameter_t: &Vector(typechecking::NamedParameter), dry_run: bool = false) -> &Value {
     if not scope { return null }
     let module = scope.module
@@ -1194,7 +1204,7 @@ export def generate_function(scope: &Scope, node: &parser::Node, parameter_t: &V
             typechecking::replace_type_defs(parameter_t3, return_t, parameter_t2, scope, replace = false)
 
             vector::insert(parameter_t3, 0,  [
-                name = "__ref",
+                name = REF,
                 tpe = typechecking::make_type_ref(ftpe.id)
             ] !typechecking::NamedParameterPre)
             let fdef = typechecking::function_def(name, parameter_t3, return_t, module)
@@ -1214,16 +1224,16 @@ export def generate_function(scope: &Scope, node: &parser::Node, parameter_t: &V
 
             return value
         } else if vector::length(parameter_t) == 1 and is_pointer(ftpe) and 
-            name == "__destruct__" and typechecking::has_destructor(ftpe.tpe) {
+            name == DESTRUCT and typechecking::has_destructor(ftpe.tpe) {
             
             let args = vector::make(typechecking::NamedParameterPre)
             args.push([
-                name = "__ptr",
+                name = PTR,
                 tpe = typechecking::make_type_ref(ftpe.id)
             ] !typechecking::NamedParameterPre)
 
-            let name_node = parser::make_identifier("__destruct__")
-            let fdef = typechecking::function_def("__destruct__", args, vector::make(type &typechecking::TypeRef), context = builtins::builtins_module)
+            let name_node = parser::make_identifier(DESTRUCT)
+            let fdef = typechecking::function_def(DESTRUCT, args, vector::make(type &typechecking::TypeRef), context = builtins::builtins_module)
             typechecking::resolve_fdef(*fdef)
             let fun = has_function(builtins::builtins, fdef)
             if fun { return fun }
@@ -1237,22 +1247,22 @@ export def generate_function(scope: &Scope, node: &parser::Node, parameter_t: &V
             value.is_generated = true
             return value
         } else if vector::length(parameter_t) == 2 and ftpe.kind == typechecking::TypeKind::POINTER and
-            name == "__construct__" and typechecking::has_copy_constructor(ftpe.tpe) {
+            name == CONSTRUCT and typechecking::has_copy_constructor(ftpe.tpe) {
             let second_parameter = vector::get(parameter_t, 1) !*NamedParameter
             if equals(second_parameter.tpe, ftpe) {
                 
                 let args = vector::make(typechecking::NamedParameterPre)
                 args.push([
-                    name = "__copy",
+                    name = COPY,
                     tpe = typechecking::make_type_ref(ftpe.id)
                 ] !typechecking::NamedParameterPre)
                 args.push([
-                    name = "__this",
+                    name = THIS,
                     tpe = typechecking::make_type_ref(second_parameter.tpe)
                 ] !typechecking::NamedParameterPre)
 
-                let name_node = parser::make_identifier("__construct__")
-                let fdef = typechecking::function_def("__construct__", args, vector::make(type &typechecking::TypeRef), context = builtins::builtins_module)
+                let name_node = parser::make_identifier(CONSTRUCT)
+                let fdef = typechecking::function_def(CONSTRUCT, args, vector::make(type &typechecking::TypeRef), context = builtins::builtins_module)
                 typechecking::resolve_fdef(*fdef)
                 let fun = has_function(builtins::builtins, fdef)
                 if fun { return fun }
@@ -1289,8 +1299,8 @@ export def create_underscore(scope: &Scope, name_node: &parser::Node, tpe: &type
         tpe = tpe,
         global = scope.is_global,
         phase = Phase::COMPILED,
-        name = "_",
-        _assembly_name = "_",
+        name = UNDERSCORE,
+        _assembly_name = UNDERSCORE,
         offset = scope.underscore_count,
         previous_underscore = scope.underscore,
         module = scope.module
@@ -1351,7 +1361,7 @@ export def get_function_check(
     only_function: bool = false,
     re_exports: bool = true,
     context: &Scope = null,
-    path: &Vector(Str) = null
+    path: &Vector(Symbol) = null
 ) -> bool, &Value {
 
     var code, value_and_scope = get_function_check_impl(scope, id, parameter_t, dry_run, force_compile, only_function, re_exports, context, path)
@@ -1388,11 +1398,11 @@ def get_function_check_impl(
     only_function: bool = false,
     re_exports: bool = true,
     context: &Scope = null,
-    path: &Vector(Str) = null
+    path: &Vector(Symbol) = null
 ) -> bool, &ValueAndScope {
 
     if not path {
-        path = vector::make(Str)
+        path = vector::make(Symbol)
     }
     if not context {
         context = scope
@@ -1572,15 +1582,15 @@ def get_function_check_impl(
 
         return code, value
     } else {
-        let head = vector::head_vec((@id).value.identifier.path)
-        let tail = vector::tail((@id).value.identifier.path)
+        let head = vector::head_vec(id.value.identifier.path)
+        let tail = vector::tail(id.value.identifier.path)
 
         let id_head = parser::copy_node(id)
-        (@id_head).value.identifier.path = head
+        id_head.value.identifier.path = head
         let id_tail = parser::copy_node(id)
-        (@id_tail).value.identifier.path = tail
+        id_tail.value.identifier.path = tail
 
-        path.push((@id).value.identifier.path(0))
+        path.push(id.value.identifier.path(0))
 
         let s = get(scope, id_head)
         if s {
@@ -1662,6 +1672,9 @@ export def get(
     return value
 }
 
+let UNDERSCORE = intern("_")
+let _MAIN_ = intern("__main__")
+
 def get_impl(
     scope: &Scope, 
     id: &parser::Node, 
@@ -1705,8 +1718,8 @@ def get_impl(
     }
 
     if vector::length((@id).value.identifier.path) == 1 {
-        let name: Str = (@id).value.identifier.path(0)
-        if name == "_" { 
+        let name: Symbol = (@id).value.identifier.path(0)
+        if name == UNDERSCORE { 
             return get_underscore(scope) 
         }
         var value = scope.fields.get_or_default(name, null)
@@ -1751,7 +1764,7 @@ def get_impl(
             }
         }
         
-        if name != "__main__" and re_exports {
+        if name != _MAIN_ and re_exports {
             if scope.re_exports {
                 value = check_for_re_exports(id, scope, value)
             }
@@ -1844,9 +1857,9 @@ export def create_path(scope: &Scope, node: &parser::Node) -> &Scope {
         let scope_v = scope.fields.get_or_default(ident, null)
         if not scope_v {
             let n = parser::copy_node(node)
-            let vec = vector::make(Str)
+            let vec = vector::make(Symbol)
             vec.push(ident)
-            (@n).value.identifier.path = vec
+            n.value.identifier.path = vec
             let scope2 = enter_scope(scope)
             enter_namespace(scope, scope2, n)
             scope = scope2
@@ -1855,7 +1868,7 @@ export def create_path(scope: &Scope, node: &parser::Node) -> &Scope {
                 errors::errorn(node, "Illegal declaration of `", parser::identifier_to_str(node), "`")
                 return null
             } else {
-                scope = (@scope_v).get_scope()
+                scope = scope_v.get_scope()
             }
         }
     }
@@ -1864,7 +1877,7 @@ export def create_path(scope: &Scope, node: &parser::Node) -> &Scope {
 
 // Returns the last element in a path, eg Element for path::Element
 // TODO Move this elsewhere
-export def last_path_element(node: &parser::Node) -> Str {
+export def last_path_element(node: &parser::Node) -> Symbol {
     assert(node.kind == parser::NodeKind::IDENTIFIER)
     let length = vector::length(node.value.identifier.path)
     return node.value.identifier.path(length - 1)
@@ -1962,7 +1975,7 @@ export def create_function(scope: &Scope, name_node: &parser::Node, v: &Value, i
     if scope.fields.contains(name) {
         var val = scope.fields(name)
         if val.kind != ValueKind::FUNCTION {
-            errors::errorn(name_node, "Redeclaration of `", name, "`")
+            errors::errorn(name_node, "Redeclaration of `", name.to_owned(), "`")
             return null 
         }
         var next = val
@@ -1978,7 +1991,7 @@ export def create_function(scope: &Scope, name_node: &parser::Node, v: &Value, i
             if typechecking::parameter_equals(next.fdef, fdef.parameter_t, scope) {
                 //if phase == Phase::DECLARED { return next }
                 if phase == Phase::DEFINED and next.phase != Phase::DECLARED and next.phase != Phase::CACHED {
-                    errors::errorn(name_node, "Function `", name, "` was already declared previously (same arguments)")
+                    errors::errorn(name_node, "Function `", to_owned(name), "` was already declared previously (same arguments)")
                     return null
                 } else {
                     // Make sure we keep the chain intact
@@ -2094,7 +2107,7 @@ export def create_polymorph(
     return create_function(poly_scope, name_node, v, impl)
 }
 
-export def create_temporary(scope: &Scope, name: Str, tpe: &typechecking::TypeRef) -> &Value {
+export def create_temporary(scope: &Scope, name: Symbol, tpe: &typechecking::TypeRef) -> &Value {
     let v = [
         kind = ValueKind::VALUE,
         share = parser::ShareMarker::NONE,
@@ -2157,7 +2170,7 @@ export def create_variable(
     if extern {
         v._assembly_name = name
     } else if global {
-        v._assembly_name = typechecking::append_module(name, (@name_node).loc.module)
+        v._assembly_name = intern(typechecking::append_module(name.to_owned(), (@name_node).loc.module))
     } else {
         v._assembly_name = name
         v.offset = get_scope_count(scope)
@@ -2169,7 +2182,7 @@ export def create_variable(
             (phase == Phase::COMPILED and val.phase == Phase::COMPILED) or
             val.kind != ValueKind::VALUE {
 
-            errors::errorn(name_node, "Redeclaration of `", name, "`")
+            errors::errorn(name_node, "Redeclaration of `", to_view(name), "`")
         } else {
             let old_node = val.node
             if not v.tpe { v.tpe = val.tpe }
@@ -2209,13 +2222,13 @@ export def create_type(
     scope = create_path(scope, name_node)
     if not scope { return null }
     let name = last_path_element(name_node)
-    let ident =  make_ident(name, scope.module, node.signature_hash if node else 0, node.hash if node else 0, null, IdentKind::TYPE)
+    let ident = make_ident(name, scope.module, node.signature_hash if node else 0, node.hash if node else 0, 0, IdentKind::TYPE)
 
     let value = scope.fields.get_or_default(name, null)
     if value {
         if phase == Phase::DEFINED and value.phase != Phase::DECLARED and value.phase != Phase::CACHED or
             value.kind != ValueKind::TYPE {
-            errors::errorn(node, "Redeclaration of `", name, "`")
+            errors::errorn(node, "Redeclaration of `", to_view(name), "`")
         } else {
             value.tpe = tpe
             value.phase = phase
@@ -2439,7 +2452,7 @@ export def enter_namespace(scope: &Scope, scope2: &Scope, node: &parser::Node) -
 
     let value = scope.fields.get_or_default(name, null)
     if value and not value.get_scope() {
-        errors::errorn(node, "Redeclaration of `", name, "`")
+        errors::errorn(node, "Redeclaration of `", to_view(name), "`")
     } else {
         scope.fields(name) = v
     }

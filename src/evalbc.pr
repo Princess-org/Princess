@@ -12,6 +12,7 @@ import consteval
 import builtins
 import debug
 import serialize as ser
+import intern
 
 type FFICallSite = struct {
     ffi_cif: ffi::s_ffi_cif
@@ -93,7 +94,7 @@ export def serialize(mem: *, tpe: &typechecking::Type, value: compiler::Value) {
             }
         case typechecking::TypeKind::POINTER, typechecking::TypeKind::BYREF
             if is_function(tpe.tpe) and value.kind == compiler::ValueKind::GLOBAL {
-                var function = consteval::const_module.result.functions.get_or_default(value.name, null)
+                var function = consteval::const_module.result.functions.get_or_default(value.symbol, null)
                 (@(mem !*int64)) = to_function_ptr(function) !int64
             } else {
                 (@(mem !*int64)) = value.i
@@ -225,18 +226,18 @@ export def deserialize(mem: *, tpe: &typechecking::Type) -> compiler::Value {
 
 export def set(module: &toolchain::Module, global: compiler::Value, value: compiler::Value) {
     assert global.kind == compiler::ValueKind::GLOBAL
-    let mem = get_global_address(module, global.name)
+    let mem = get_global_address(module, global.symbol)
     serialize(mem, global.tpe, value)
 }
 
 export def get(program: &Program, value: compiler::Value, module: &toolchain::Module) -> compiler::Value {
     if value.kind == compiler::ValueKind::LOCAL {
-        if program.captures.contains(value.name) {
-            let mem = program.captures(value.name)
+        if program.captures.contains(value.symbol) {
+            let mem = program.captures(value.symbol)
             return deserialize(mem, value.tpe.resolve())
         }
     } else if value.kind == compiler::ValueKind::GLOBAL {
-        let mem = get_global_address(module, value.name)
+        let mem = get_global_address(module, value.symbol)
         return deserialize(mem, value.tpe.resolve())
     } else {
         return value
@@ -926,11 +927,11 @@ def type_to_ffi(tpe: &typechecking::Type, varargs: bool = false) -> ffi::s__ffi_
     }   
 }
 
-def get_global_address(state: *State, global_name: Str) -> * {
+def get_global_address(state: *State, global_name: intern::Symbol) -> * {
     return get_global_address(state.module, global_name)
 }
 
-def get_global(module: &toolchain::Module, global_name: Str) -> &compiler::Global {
+def get_global(module: &toolchain::Module, global_name: intern::Symbol) -> &compiler::Global {
     var global = toolchain::types.result.globals.get_or_default(global_name, null)
     if not global {
         global = module.result.globals.get_or_default(global_name, null)
@@ -941,11 +942,10 @@ def get_global(module: &toolchain::Module, global_name: Str) -> &compiler::Globa
     return global
 }
 
-def get_global_address(module: &toolchain::Module, global_name: Str) -> * {
+def get_global_address(module: &toolchain::Module, global_name: intern::Symbol) -> * {
     let cstate = module.compiler_state
     var mem = consteval::compiler_state.globals.get_or_default(global_name, null)
     if mem { 
-        bctrace("Found global '", global_name, "' at ", mem, "\n")
         return mem 
     }
 
@@ -954,20 +954,18 @@ def get_global_address(module: &toolchain::Module, global_name: Str) -> * {
     function = module.result.functions.get_or_default(global_name, null)
     if function { return to_function_ptr(function) }
 
-    let ffi_global = preload::symbols.get_or_default(global_name, null)
+    let ffi_global = preload::symbols.get_or_default(global_name.to_owned(), null) // TODO can speed this up too with Symbol
     if ffi_global { return ffi_global.variable }
 
     let global = get_global(module, global_name)
     
     if not global {
-        error("Global '", global_name, "' not found\n")
+        error("Global '", to_owned(global_name), "' not found\n")
         assert
     }
     let ltpe = global.tpe.resolve()
     mem = consteval::compiler_state.mem.allocate(ltpe.size)
-    bctrace("Allocated global '", global_name, "' of size ", ltpe.size, " at ", mem, "\n")
     if global.value {
-        bctrace("Initializing global '", global_name, "' with value ", global.value, "\n")
         serialize(mem, ltpe, @global.value)
     }
     consteval::compiler_state.globals(global_name) = mem
@@ -1088,19 +1086,19 @@ def call_local(state: *State, signature: typechecking::Signature, fp: *) {
     ffi_call(state, *call_site.ffi_cif, fp !(def ->), false, signature.parameter_t, ret_tpe, signature.parameter_t.length !uint32)
 }
 
-def call_global(state: *State, nargs: uint32, global_name: Str) {
+def call_global(state: *State, nargs: uint32, global_name: Symbol) {
     let function = consteval::const_module.result.functions.get_or_default(global_name, null)
     if function == null {
-        error("Function '", global_name, "' not found\n")
+        error("Function '", to_owned(global_name), "' not found\n")
         assert
     }
     call_global(state, nargs, function, function.args)
 }
 
-def call_va_global(state: *State, global_name: Str, args: &Vector(typechecking::NamedParameter)) {
+def call_va_global(state: *State, global_name: Symbol, args: &Vector(typechecking::NamedParameter)) {
     let function = consteval::const_module.result.functions.get_or_default(global_name, null)
     if function == null {
-        error("Function '", global_name, "' not found\n")
+        error("Function '", to_owned(global_name), "' not found\n")
         assert
     }
     call_global(state, args.length !uint32, function, args)
@@ -1110,7 +1108,7 @@ def call_global(state: *State, nargs: uint32, function: &compiler::Function, arg
     bctrace("Calling function `", function.name, "` with ", nargs, " arguments\n")
     if function.imported {
         let ret_tpe = function.ret.resolve()
-        let ffi_function = preload::symbols(function.name)
+        let ffi_function = preload::symbols(function.name.to_owned())
         let ffi_function_ptr = preload::get_function(ffi_function)
 
         var call_site: FFICallSite
@@ -1202,17 +1200,17 @@ def serialize(is_constant: *bool, value: compiler::Value, global: &compiler::Glo
             gep.value.gep = [
                 ret = loc,
                 tpe = global.tpe,
-                value = [ kind = compiler::ValueKind::GLOBAL, name = global.name, tpe = typechecking::pointer(global.tpe) ] !compiler::Value,
+                value = [ kind = compiler::ValueKind::GLOBAL, symbol = global.name, tpe = typechecking::pointer(global.tpe) ] !compiler::Value,
                 index = index_array
             ] !compiler::InsnGetElementPtr
             compiler::push_insn(gep, cstate)
         } else {
-            loc = [ kind = compiler::ValueKind::GLOBAL, name = global.name, tpe = global.tpe ] !compiler::Value
+            loc = [ kind = compiler::ValueKind::GLOBAL, symbol = global.name, tpe = global.tpe ] !compiler::Value
         }
 
         let new_global = [
             private = true,
-            name = compiler::make_global_name("const", cstate),
+            name = compiler::make_global_name("const", cstate).intern(),
             tpe = value.tpe.tpe,
             line = -1
         ] !&compiler::Global
@@ -1222,7 +1220,7 @@ def serialize(is_constant: *bool, value: compiler::Value, global: &compiler::Glo
         
         let store = compiler::make_insn(compiler::InsnKind::STORE)
         store.value.store = [
-            value = [ kind = compiler::ValueKind::GLOBAL, tpe = value.tpe, name = new_global.name ] !compiler::Value,
+            value = [ kind = compiler::ValueKind::GLOBAL, tpe = value.tpe, symbol = new_global.name ] !compiler::Value,
             loc = loc
         ] !compiler::InsnStore
         compiler::push_insn(store, cstate)
@@ -1240,7 +1238,7 @@ def serialize(is_constant: *bool, value: compiler::Value, global: &compiler::Glo
         let tpe = typechecking::static_array(builtins::char_, length * size)
         let new_global = [
             private = true,
-            name = compiler::make_global_name("const", cstate),
+            name = compiler::make_global_name("const", cstate).intern(),
             tpe = tpe,
             line = -1
         ] !&compiler::Global
@@ -1263,7 +1261,7 @@ def serialize(is_constant: *bool, value: compiler::Value, global: &compiler::Glo
         gep.value.gep = [
             ret = loc,
             tpe = global.tpe,
-            value = [ kind = compiler::ValueKind::GLOBAL, name = global.name, tpe = typechecking::pointer(global.tpe) ] !compiler::Value,
+            value = [ kind = compiler::ValueKind::GLOBAL, symbol = global.name, tpe = typechecking::pointer(global.tpe) ] !compiler::Value,
             index = index_array
         ] !compiler::InsnGetElementPtr
         compiler::push_insn(gep, cstate)
@@ -1276,7 +1274,7 @@ def serialize(is_constant: *bool, value: compiler::Value, global: &compiler::Glo
         gep2.value.gep = [
             ret = gep2_ret,
             tpe = tpe,
-            value = [ kind = compiler::ValueKind::GLOBAL, tpe = typechecking::pointer(tpe), name = new_global.name ] !compiler::Value,
+            value = [ kind = compiler::ValueKind::GLOBAL, tpe = typechecking::pointer(tpe), symbol = new_global.name ] !compiler::Value,
             index = index_array2
         ] !compiler::InsnGetElementPtr
         compiler::push_insn(gep2, cstate)
@@ -1306,7 +1304,7 @@ def serialize(is_constant: *bool, value: compiler::Value, global: &compiler::Glo
     }
 }
 
-export def serialize_value(key: Str, value: compiler::Value, module: &toolchain::Module, cstate: &compiler::State) -> &compiler::Global {
+export def serialize_value(key: intern::Symbol, value: compiler::Value, module: &toolchain::Module, cstate: &compiler::State) -> &compiler::Global {
     let prev_block = cstate.current_block
     cstate.current_block = module.code
 

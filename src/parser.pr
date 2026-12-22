@@ -8,6 +8,7 @@ import scope
 import errors
 import debug
 import compiler
+import intern
 import server::server as server
 
 export type NodeKind = enum {
@@ -342,7 +343,7 @@ export type NodeIfExpr = struct {
 }
 
 export type NodeIdentifier = struct {
-    path: &Vector(Str)
+    path: &Vector(Symbol)
     args: &Vector(&Node)
     // Vector of typechecking::NamedParameter
     types: &Vector(typechecking::NamedParameter)
@@ -364,7 +365,7 @@ export type NodeStructuralMember = struct {
 
 export type NodeProgram = struct {
     // Map of typechecking::Type
-    locals: &SMap(typechecking::TypeId)
+    locals: &Map(Symbol, typechecking::TypeId)
     has_defer: bool
     body: &Vector(&Node)
     function: &compiler::Function
@@ -517,11 +518,12 @@ def hash(nodes: &Vector(&Node)) -> uint64 {
     return h
 }
 
-def hash(path: &Vector(Str)) -> uint64 {
+def hash(path: &Vector(Symbol)) -> uint64 {
     if not path { return 0 }
     var h: uint64 = 17
     for var i in 0..path.length {
-        h = combine_hashes(h, hash(path(i)))
+        // TODO Cache hash for symbols
+        h = combine_hashes(h, hash(path(i).to_owned()))
     }
     return h
 }
@@ -1279,8 +1281,8 @@ export def current_module(state: &ParseState) -> &toolchain::Module {
     return state.current_module
 }
 
-export def make_identifier(s: Str...) -> &Node {
-    let vec = vector::make(Str)
+export def make_identifier(s: Symbol...) -> &Node {
+    let vec = vector::make(Symbol)
     for var i in 0..s.size {
         vec.push(s(i))
     }
@@ -1295,6 +1297,14 @@ export def make_identifier(s: Str...) -> &Node {
     ] !Node
     node.value.identifier.path = vec
     return node
+}
+
+export def make_identifier(s: Str...) -> &Node {
+    let arr = allocate(Symbol, s.size)
+    for var i in 0..s.size {
+        arr(i) = intern(s(i))
+    }
+    return make_identifier(arr)
 }
 
 export def identifier_from_str(s: Str) -> &Node {
@@ -1468,12 +1478,24 @@ export def deep_copy_node(node: &Node, clear_svalue: bool = true) -> &Node {
     return copy
 }
 
+export def identifier_to_symbol(node: &Node) -> Symbol {
+    assert node.kind == NodeKind::IDENTIFIER
+    let len = vector::length(node.value.identifier.path)
+    // fast path for single identifier 
+    if len == 1 { return node.value.identifier.path(0) }
+    return intern(identifier_to_str(node))
+}
+
 export def identifier_to_str(node: &Node, types: bool = true) -> Str {
     assert node.kind == NodeKind::IDENTIFIER
     var res: &StringBuffer = ""
     let len = vector::length(node.value.identifier.path)
+    if len == 1 and (not types or not node.value.identifier.types) { 
+        return node.value.identifier.path(0).to_owned() 
+    }
+
     for var i in 0..len {
-        res += node.value.identifier.path(i)
+        res += to_view(node.value.identifier.path(i))
         if i < len - 1 {
             res += "::"
         }
@@ -1679,9 +1701,9 @@ def parse_identifier(parse_state: &ParseState) -> &Node {
         token = pop(parse_state)
     }
     
-    let path = vector::make(Str)
+    let path = vector::make(Symbol)
     loop {
-        path.push(token.value.str)
+        path.push(token.value.symbol)
         token = peek(parse_state)
         if token.tpe == lexer::TokenType::DOUBLE_COLON {
             token = pop(parse_state)
@@ -1723,7 +1745,7 @@ def parse_identifier(parse_state: &ParseState) -> &Node {
             }
             expect(parse_state, lexer::TokenType::C_PAREN, "Expected ')'")
         } else {
-            path.push("")   // Push an empty last path element so that you can autocomplete based on the head
+            path.push(0)   // Push an empty last path element so that you can autocomplete based on the head
         }
     }
 
@@ -2789,11 +2811,14 @@ def expect_func_args(parse_state: &ParseState, node: &Node, parens: bool = true)
     return call
 }
 
+let TYPE = intern("type")
+let IMPLEMENTS = intern( "implements")
+
 def expect_member_access(parse_state: &ParseState, node: &Node) -> &Node {
     var token = peek(parse_state)
     var right: &Node
     if token.tpe == lexer::TokenType::K_TYPE {
-        right = make_operator_ident("type", token, parse_state)
+        right = make_operator_ident(TYPE, token, parse_state)
         pop(parse_state)
     } else {
         right = expect_identifier(parse_state)
@@ -3347,9 +3372,39 @@ def expect_expression_no_assign(parse_state: &ParseState) -> &Node {
     return node
 }
 
-def make_operator_ident(name: Str, token: Token, parse_state: &ParseState) -> &Node {
+let __pos     = intern("__pos__")
+let __add     = intern("__add__")
+let __neg     = intern("__neg__")
+let __sub     = intern("__sub__")
+let __mul     = intern("__mul__")
+let __div     = intern("__div__")
+let __mod     = intern("__mod__")
+let __rshift  = intern("__rshift__")
+let __lshift  = intern("__lshift__")
+let __and     = intern("__and__")
+let __or      = intern("__or__")
+let __xor     = intern("__xor__")
+let __invert  = intern("__invert__")
+let __lt      = intern("__lt__")
+let __gt      = intern("__gt__")
+let __le      = intern("__le__")
+let __ge      = intern("__ge__")
+let __eq      = intern("__eq__")
+let __ne      = intern("__ne__")
+let __isub    = intern("__isub__")
+let __iadd    = intern("__iadd__")
+let __imul    = intern("__imul__")
+let __idiv    = intern("__idiv__")
+let __imod    = intern("__imod__")
+let __irshift = intern("__irshift__")
+let __ilshift = intern("__ilshift__")
+let __iand    = intern("__iand__")
+let __ior     = intern("__ior__")
+let __ixor    = intern("__ixor__")
+
+def make_operator_ident(name: Symbol, token: Token, parse_state: &ParseState) -> &Node {
     let ident = make_node(NodeKind::IDENTIFIER, token.line, token.column, parse_state)
-    let path = vector::make(Str)
+    let path = vector::make(Symbol)
     path.push(name)
     ident.value.identifier.path = path
     ident._hash = combine_hashes(ident.kind !uint64, hash(path))
@@ -3358,69 +3413,69 @@ def make_operator_ident(name: Str, token: Token, parse_state: &ParseState) -> &N
 
 def operator_token_to_name(is_prefix: bool, name: &Node, operator_token: Token, parse_state: &ParseState) -> &Node {
     if operator_token.tpe == lexer::TokenType::OP_ASSIGN {
-        return make_operator_ident("__set_" + identifier_to_str(name) + "__", operator_token, parse_state)
+        return make_operator_ident(intern("__set_" + identifier_to_str(name) + "__"), operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_ADD {
         if is_prefix {
-            return make_operator_ident("__pos__", operator_token, parse_state)
+            return make_operator_ident(__pos, operator_token, parse_state)
         } else {
-            return make_operator_ident("__add__", operator_token, parse_state)
+            return make_operator_ident(__add, operator_token, parse_state)
         }
     } else if operator_token.tpe == lexer::TokenType::OP_SUB {
         if is_prefix {
-            return make_operator_ident("__neg__", operator_token, parse_state)
+            return make_operator_ident(__neg, operator_token, parse_state)
         } else {            
-            return make_operator_ident("__sub__", operator_token, parse_state)
+            return make_operator_ident(__sub, operator_token, parse_state)
         }
     } else if operator_token.tpe == lexer::TokenType::OP_MUL {
-        return make_operator_ident("__mul__", operator_token, parse_state)
+        return make_operator_ident(__mul, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_DIV {
-        return make_operator_ident("__div__", operator_token, parse_state)
+        return make_operator_ident(__div, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_MOD {
-        return make_operator_ident("__mod__", operator_token, parse_state)
+        return make_operator_ident(__mod, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_SHR {
-        return make_operator_ident("__rshift__", operator_token, parse_state)
+        return make_operator_ident(__rshift, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_SHL {
-        return make_operator_ident("__lshift__", operator_token, parse_state)
+        return make_operator_ident(__lshift, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_BAND {
-        return make_operator_ident("__and__", operator_token, parse_state)
+        return make_operator_ident(__and, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_BOR {
-        return make_operator_ident("__or__", operator_token, parse_state)
+        return make_operator_ident(__or, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_BXOR {
-        return make_operator_ident("__xor__", operator_token, parse_state)
+        return make_operator_ident(__xor, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_BNOT {
-        return make_operator_ident("__invert__", operator_token, parse_state)
+        return make_operator_ident(__invert, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_LT {
-        return make_operator_ident("__lt__", operator_token, parse_state)
+        return make_operator_ident(__lt, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_GT {
-        return make_operator_ident("__gt__", operator_token, parse_state)
+        return make_operator_ident(__gt, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_LEQ {
-        return make_operator_ident("__le__", operator_token, parse_state)
+        return make_operator_ident(__le, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_GEQ {
-        return make_operator_ident("__ge__", operator_token, parse_state)
+        return make_operator_ident(__ge, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_EQ {
-        return make_operator_ident("__eq__", operator_token, parse_state)
+        return make_operator_ident(__eq, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_NEQ {
-        return make_operator_ident("__ne__", operator_token, parse_state)
+        return make_operator_ident(__ne, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_SUB_EQ {
-        return make_operator_ident("__isub__", operator_token, parse_state)
+        return make_operator_ident(__isub, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_ADD_EQ {
-        return make_operator_ident("__iadd__", operator_token, parse_state)
+        return make_operator_ident(__iadd, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_MUL_EQ {
-        return make_operator_ident("__imul__", operator_token, parse_state)
+        return make_operator_ident(__imul, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_DIV_EQ {
-        return make_operator_ident("__idiv__", operator_token, parse_state)
+        return make_operator_ident(__idiv, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_MOD_EQ {
-        return make_operator_ident("__imod__", operator_token, parse_state)
+        return make_operator_ident(__imod, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_SHR_EQ {
-        return make_operator_ident("__irshift__", operator_token, parse_state)
+        return make_operator_ident(__irshift, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_SHL_EQ {
-        return make_operator_ident("__ilshift__", operator_token, parse_state)
+        return make_operator_ident(__ilshift, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_AND_EQ {
-        return make_operator_ident("__iand__", operator_token, parse_state)
+        return make_operator_ident(__iand, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_OR_EQ {
-        return make_operator_ident("__ior__", operator_token, parse_state)
+        return make_operator_ident(__ior, operator_token, parse_state)
     } else if operator_token.tpe == lexer::TokenType::OP_XOR_EQ {
-        return make_operator_ident("__ixor__", operator_token, parse_state)
+        return make_operator_ident(__ixor, operator_token, parse_state)
     }
     return null
 }
@@ -3880,7 +3935,7 @@ def parse_typedecl(parse_state: &ParseState, share: ShareMarker) -> &Node {
             vec_left.push(type_node)
         }
 
-        if token.tpe == lexer::TokenType::IDENTIFIER and token.value.str == "implements" {
+        if token.tpe == lexer::TokenType::IDENTIFIER and token.value.symbol == IMPLEMENTS {
             if is_reference {
                 let ref_node = make_node(NodeKind::REF_T, line, column, parse_state)
                 ref_node.value.t_parr = [
